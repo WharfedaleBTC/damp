@@ -5,8 +5,8 @@ use simplicity_damp_signer::{
     keys::{HolderKeyLocator, WalletBranch, WalletKeyLocator},
     network::DeploymentNetwork,
     ops::request::{
-        BootstrapRequest, PolicyUpdateRequest, PreparePolicyRequest, ReissuanceRequest,
-        SplitFundingRequest, TransferRequest,
+        BootstrapRequest, PolicyUpdateRequest, PreparePolicyRequest, PublicationRequest,
+        ReissuanceRequest, SplitFundingRequest, TransferRequest,
     },
     utxo::{InputSource, InputStatus, Utxo},
     wire::{execute_audit_credentials, export_audit_credentials_json},
@@ -18,12 +18,11 @@ use anyhow::Context;
 use damp_core::policy::{PolicySet, TreeDepth};
 use damp_core::registry::{AssetMetadata, PolicySnapshot, REGISTRY_SCHEMA, SupplyMode};
 use elements::confidential::Value;
-use elements::hashes::Hash as _;
 use elements::{Address, AssetId};
 
 #[test]
 fn non_issuer_holder_transfers_with_confidential_fee_funding() -> anyhow::Result<()> {
-    let network = DeploymentNetwork::ElementsRegtest;
+    let network = DeploymentNetwork::wharfedale([2; 32]);
     let issuer = Signer::new(MNEMONIC, network)?;
     let holder = Signer::new(
         "legal winner thank year wave sausage worth useful legal winner thank yellow",
@@ -157,15 +156,15 @@ fn non_issuer_holder_transfers_with_confidential_fee_funding() -> anyhow::Result
 
 #[test]
 fn managed_lifecycle_builds_and_executes_every_operation() -> anyhow::Result<()> {
-    let signer = Signer::new(MNEMONIC, DeploymentNetwork::ElementsRegtest)?;
-    let network = DeploymentNetwork::ElementsRegtest;
+    let signer = Signer::new(MNEMONIC, DeploymentNetwork::wharfedale([2; 32]))?;
+    let network = DeploymentNetwork::wharfedale([2; 32]);
     let policy_asset = AssetId::from_str(&"aa".repeat(32))?;
     let funding = [
         funding_utxo(&signer, network, policy_asset, 20_000, 1, 0)?,
         funding_utxo(&signer, network, policy_asset, 20_000, 2, 1)?,
     ];
     let bootstrapped = signer.bootstrap(BootstrapRequest {
-        network: DeploymentNetwork::ElementsRegtest,
+        network: DeploymentNetwork::wharfedale([2; 32]),
         policy_asset: public_asset(policy_asset),
         deployment_salt: "11".repeat(32).parse()?,
         asset: AssetMetadata::new("DAMP Test Asset".to_owned(), "DAMPT".to_owned(), 0)?,
@@ -177,6 +176,33 @@ fn managed_lifecycle_builds_and_executes_every_operation() -> anyhow::Result<()>
     })?;
     bootstrapped.deployment.deployment_id();
     bootstrapped.initial_policy.tree();
+
+    // The issuer signs registry files for publication; other indexes are refused.
+    let path = format!("deployments/{}.json", bootstrapped.deployment_id);
+    let content = format!(
+        "{}\n",
+        serde_json::to_string_pretty(&bootstrapped.deployment)?
+    );
+    let publication = PublicationRequest {
+        deployment: bootstrapped.deployment.clone(),
+        issuer_derivation_index: bootstrapped.issuer_derivation_index,
+        path: path.clone(),
+        content: content.clone(),
+    };
+    let signature = hex::decode(signer.sign_publication(&publication)?)?;
+    damp_core::registry::publication::verify_publication(
+        elements::secp256k1_zkp::SECP256K1,
+        bootstrapped.deployment.issuer_public_key(),
+        &path,
+        content.as_bytes(),
+        &signature,
+    )
+    .map_err(anyhow::Error::msg)?;
+    let wrong = PublicationRequest {
+        issuer_derivation_index: bootstrapped.holder_derivation_index,
+        ..publication
+    };
+    assert!(signer.sign_publication(&wrong).is_err());
     let credentials_json = export_audit_credentials_json(
         MNEMONIC,
         network,
@@ -188,7 +214,7 @@ fn managed_lifecycle_builds_and_executes_every_operation() -> anyhow::Result<()>
     assert!(!credentials_json.contains("abandon"));
     let report_json = serde_json::to_string(&serde_json::json!({
         "deploymentId": bootstrapped.deployment_id,
-        "network": bootstrapped.deployment.network().as_str(),
+        "network": bootstrapped.deployment.network().as_string(),
     }))?;
     let signed = execute_audit_credentials(
         &credentials_json,
@@ -264,7 +290,7 @@ fn managed_lifecycle_builds_and_executes_every_operation() -> anyhow::Result<()>
                 "deployment":bootstrapped.deployment,
                 "reportJson":serde_json::to_string(&serde_json::json!({
                     "deploymentId":"00".repeat(32),
-                    "network":bootstrapped.deployment.network().as_str(),
+                    "network":bootstrapped.deployment.network().as_string(),
                 }))?,
             }),
         )
@@ -330,7 +356,7 @@ fn managed_lifecycle_builds_and_executes_every_operation() -> anyhow::Result<()>
             .is_err()
     );
     assert!(
-        Signer::new(MNEMONIC, DeploymentNetwork::LiquidTestnet)?
+        Signer::new(MNEMONIC, DeploymentNetwork::wharfedale([3; 32]))?
             .validate_recipient_address(
                 &bootstrapped.deployment,
                 &bootstrapped.initial_holder_address.confidential_address,
@@ -384,7 +410,7 @@ fn managed_lifecycle_builds_and_executes_every_operation() -> anyhow::Result<()>
             .confidential_address
             .clone(),
         amount: "600".parse().expect("valid fixture amount"),
-        fee: "4000".parse().expect("valid fixture amount"),
+        fee: "5250".parse().expect("valid fixture amount"),
     })?;
     assert_eq!(transfer.operation, "transfer");
     let transfer_transaction: elements::Transaction =
@@ -441,7 +467,7 @@ fn managed_lifecycle_builds_and_executes_every_operation() -> anyhow::Result<()>
             .confidential_address
             .clone(),
         amount: "300".parse().expect("valid fixture amount"),
-        fee: "4000".parse().expect("valid fixture amount"),
+        fee: "5250".parse().expect("valid fixture amount"),
     })?;
     transfer_anchor = parent_utxo(&again.txid, 0, &again.transaction, None, None);
     transfer_fee_change = parent_utxo(
@@ -537,8 +563,8 @@ fn managed_lifecycle_builds_and_executes_every_operation() -> anyhow::Result<()>
 
 #[test]
 fn pending_wallet_output_can_be_inspected_but_not_spent() -> anyhow::Result<()> {
-    let signer = Signer::new(MNEMONIC, DeploymentNetwork::ElementsRegtest)?;
-    let network = DeploymentNetwork::ElementsRegtest;
+    let signer = Signer::new(MNEMONIC, DeploymentNetwork::wharfedale([2; 32]))?;
+    let network = DeploymentNetwork::wharfedale([2; 32]);
     let asset = AssetId::from_str(&"aa".repeat(32))?;
     let mut pending = funding_utxo(&signer, network, asset, 5_000, 9, 0)?;
     pending = Utxo::new(
@@ -554,7 +580,7 @@ fn pending_wallet_output_can_be_inspected_but_not_spent() -> anyhow::Result<()> 
     assert!(
         signer
             .split_funding(SplitFundingRequest {
-                network: DeploymentNetwork::ElementsRegtest,
+                network: DeploymentNetwork::wharfedale([2; 32]),
                 policy_asset: public_asset(asset),
                 source_utxos: vec![pending],
                 fee: 500.try_into()?
@@ -567,8 +593,8 @@ fn pending_wallet_output_can_be_inspected_but_not_spent() -> anyhow::Result<()> 
 #[test]
 fn bootstrap_accepts_confidential_lbtc_and_normalizes_explicit_asset_change() -> anyhow::Result<()>
 {
-    let signer = Signer::new(MNEMONIC, DeploymentNetwork::ElementsRegtest)?;
-    let network = DeploymentNetwork::ElementsRegtest;
+    let signer = Signer::new(MNEMONIC, DeploymentNetwork::wharfedale([2; 32]))?;
+    let network = DeploymentNetwork::wharfedale([2; 32]);
     let policy_asset = AssetId::from_str(&"aa".repeat(32))?;
     let funding = vec![
         confidential_funding_utxo(&signer, network, policy_asset, 100_000, 0)?,
@@ -582,7 +608,7 @@ fn bootstrap_accepts_confidential_lbtc_and_normalizes_explicit_asset_change() ->
     );
 
     let bootstrapped = signer.bootstrap(BootstrapRequest {
-        network: DeploymentNetwork::ElementsRegtest,
+        network: DeploymentNetwork::wharfedale([2; 32]),
         policy_asset: public_asset(policy_asset),
         deployment_salt: "22".repeat(32).parse()?,
         asset: AssetMetadata::new("Confidential funding test".to_owned(), "CFT".to_owned(), 0)?,
@@ -658,7 +684,8 @@ fn bootstrap_accepts_confidential_lbtc_and_normalizes_explicit_asset_change() ->
         .collect::<anyhow::Result<Vec<_>>>()?;
     Signer::verify_transaction(&transaction, &spent_outputs, 2000.try_into()?)?;
     let mut change_total = 0u64;
-    for (vout, index) in [(3, 0), (4, 1)] {
+    // Both halves of the change pay the wallet's one key.
+    for vout in [3u32, 4] {
         let change = transaction
             .output
             .get(vout as usize)
@@ -670,10 +697,7 @@ fn bootstrap_accepts_confidential_lbtc_and_normalizes_explicit_asset_change() ->
             &bootstrapped.txid,
             vout,
             &bootstrapped.transaction,
-            Some(WalletKeyLocator {
-                branch: WalletBranch::Change,
-                index: index.try_into()?,
-            }),
+            Some(WalletKeyLocator::WALLET),
             None,
         );
         let inspected = signer.inspect(&[output])?;
@@ -704,15 +728,12 @@ fn bootstrap_accepts_confidential_lbtc_and_normalizes_explicit_asset_change() ->
             &bootstrapped.txid,
             3,
             &bootstrapped.transaction,
-            Some(WalletKeyLocator {
-                branch: simplicity_damp_signer::keys::WalletBranch::Change,
-                index: simplicity_damp_signer::keys::KeyIndex::ZERO,
-            }),
+            Some(WalletKeyLocator::WALLET),
             None,
         )],
         recipient_address: bootstrapped.initial_holder_address.confidential_address,
         amount: "600".parse().expect("valid fixture amount"),
-        fee: "4000".parse().expect("valid fixture amount"),
+        fee: "5250".parse().expect("valid fixture amount"),
     })?;
     assert_eq!(transfer.operation, "transfer");
     let transfer_transaction: elements::Transaction =
@@ -732,15 +753,15 @@ fn bootstrap_accepts_confidential_lbtc_and_normalizes_explicit_asset_change() ->
 
 #[test]
 fn fixed_supply_bootstrap_uses_null_reissuance_fields() -> anyhow::Result<()> {
-    let signer = Signer::new(MNEMONIC, DeploymentNetwork::ElementsRegtest)?;
-    let network = DeploymentNetwork::ElementsRegtest;
+    let signer = Signer::new(MNEMONIC, DeploymentNetwork::wharfedale([2; 32]))?;
+    let network = DeploymentNetwork::wharfedale([2; 32]);
     let policy_asset = AssetId::from_str(&"bb".repeat(32))?;
     let funding = vec![
         confidential_funding_utxo(&signer, network, policy_asset, 50_000, 0)?,
         confidential_funding_utxo(&signer, network, policy_asset, 50_000, 1)?,
     ];
     let bootstrapped = signer.bootstrap(BootstrapRequest {
-        network: DeploymentNetwork::ElementsRegtest,
+        network: DeploymentNetwork::wharfedale([2; 32]),
         policy_asset: public_asset(policy_asset),
         deployment_salt: "33".repeat(32).parse()?,
         asset: AssetMetadata::new("Fixed supply test".to_owned(), "FIX".to_owned(), 0)?,
@@ -766,9 +787,48 @@ fn fixed_supply_bootstrap_uses_null_reissuance_fields() -> anyhow::Result<()> {
 }
 
 #[test]
+fn bootstrap_issues_up_to_the_wharfedale_issuance_cap() -> anyhow::Result<()> {
+    let network = DeploymentNetwork::wharfedale([2; 32]);
+    let signer = Signer::new(MNEMONIC, network)?;
+    let policy_asset = AssetId::from_str(&"bb".repeat(32))?;
+    let request = |supply: &str| -> anyhow::Result<BootstrapRequest> {
+        Ok(BootstrapRequest {
+            network,
+            policy_asset: public_asset(policy_asset),
+            deployment_salt: "44".repeat(32).parse()?,
+            asset: AssetMetadata::new("Cap test".to_owned(), "CAP".to_owned(), 8)?,
+            issued_supply: supply.parse()?,
+            supply_mode: SupplyMode::Fixed,
+            policy_utxos: vec![
+                confidential_funding_utxo(&signer, network, policy_asset, 50_000, 0)?,
+                confidential_funding_utxo(&signer, network, policy_asset, 50_000, 1)?,
+            ],
+            fee: "2000".parse()?,
+            required_confirmations: 1,
+        })
+    };
+    let at_cap = signer.bootstrap(request("2100000000000000")?)?;
+    let transaction: elements::Transaction =
+        elements::encode::deserialize(&hex::decode(&at_cap.transaction)?)?;
+    assert_eq!(
+        transaction.input[0].asset_issuance.amount,
+        Value::Explicit(2_100_000_000_000_000)
+    );
+    let refused = signer
+        .bootstrap(request("2100000000000001")?)
+        .expect_err("Wharfedale rejects an issuance above MAX_MONEY");
+    assert!(
+        refused
+            .to_string()
+            .contains("at most 2100000000000000 base units")
+    );
+    Ok(())
+}
+
+#[test]
 fn bootstrap_extends_confidential_selection_for_split_change() -> anyhow::Result<()> {
-    let signer = Signer::new(MNEMONIC, DeploymentNetwork::ElementsRegtest)?;
-    let network = DeploymentNetwork::ElementsRegtest;
+    let signer = Signer::new(MNEMONIC, DeploymentNetwork::wharfedale([2; 32]))?;
+    let network = DeploymentNetwork::wharfedale([2; 32]);
     let policy_asset = AssetId::from_str(&"bc".repeat(32))?;
     let funding = vec![
         confidential_funding_utxo(&signer, network, policy_asset, 1_000, 0)?,
@@ -776,7 +836,7 @@ fn bootstrap_extends_confidential_selection_for_split_change() -> anyhow::Result
         confidential_funding_utxo(&signer, network, policy_asset, 5_000, 2)?,
     ];
     let result = signer.bootstrap(BootstrapRequest {
-        network: DeploymentNetwork::ElementsRegtest,
+        network: DeploymentNetwork::wharfedale([2; 32]),
         policy_asset: public_asset(policy_asset),
         deployment_salt: "44".repeat(32).parse()?,
         asset: AssetMetadata::new("Confidential headroom test".to_owned(), "CHT".to_owned(), 0)?,

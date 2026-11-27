@@ -44,9 +44,11 @@ fn run() -> anyhow::Result<()> {
                 token: "access-token".into(),
                 index_dir: "history".into(),
                 port: 8778,
-                origin: "http://127.0.0.1:5173".into(),
+                // The DAMP web app of the local Docker setup (`make run`).
+                origin: "http://localhost:8091".into(),
                 provider: ProviderConfig::Esplora {
-                    url: "https://blockstream.info/liquidtestnet/api".into(),
+                    // The local network's full node (rpc0) serves Esplora next to its JSON-RPC.
+                    url: "http://127.0.0.1:18447".into(),
                 },
                 index_max_mib: 10240,
             };
@@ -144,7 +146,7 @@ fn run() -> anyhow::Result<()> {
             ensure!(
                 cert["schema"] == "damp-audit-report-authorization/v1"
                     && cert["deploymentId"] == manifest.deployment_id().to_string()
-                    && cert["network"] == manifest.network().as_str()
+                    && cert["network"] == manifest.network().as_string()
                     && cert["issuerPublicKey"] == manifest.issuer_public_key().to_string()
                     && cert["auditPublicKey"] == manifest.audit().public_key.to_string()
                     && cert["reportPublicKey"] == sig["publicKey"],
@@ -168,7 +170,7 @@ fn run() -> anyhow::Result<()> {
             ensure!(
                 report["schema"] == "damp-audit-report/v2"
                     && report["deploymentId"] == manifest.deployment_id().to_string()
-                    && report["network"] == manifest.network().as_str(),
+                    && report["network"] == manifest.network().as_string(),
                 "report scope mismatch"
             );
             println!(

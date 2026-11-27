@@ -1,0 +1,62 @@
+# DAMP web app: the static app, /config.json (written at start by 40-damp-config.sh), the
+# registry directory, a Wharfedale node's Esplora API and the Wharfedale web app's faucet.
+server {
+  listen 80;
+  server_name _;
+
+  root /usr/share/nginx/html;
+  index index.html;
+
+  location = /config.json {
+    add_header Cache-Control "no-store";
+  }
+
+  # Publishing: the registry service checks the issuer's signature and the chain, then stores
+  # the file (crates/damp-registry).
+  location = /registry/publish {
+    limit_except POST { deny all; }
+    client_max_body_size 512k;
+    proxy_pass ${REGISTRY_UPSTREAM}/publish;
+    proxy_http_version 1.1;
+    proxy_read_timeout 60s;
+  }
+
+  # Published deployments and policy snapshots (the `registry` volume, written by the registry
+  # service). Read-only over HTTP.
+  location /registry/ {
+    alias /registry/;
+    add_header Cache-Control "no-store";
+    limit_except GET { deny all; }
+  }
+
+  location = /esplora {
+    return 301 /esplora/;
+  }
+
+  # Read-only Esplora routes, plus POST /tx (broadcast). The node's JSON-RPC (POST /) is not
+  # exposed.
+  location /esplora/ {
+    limit_except GET POST { deny all; }
+    set $post_ok "yes";
+    if ($request_method = POST) { set $post_ok "no"; }
+    if ($uri = /esplora/tx) { set $post_ok "yes"; }
+    if ($post_ok = "no") { return 405; }
+    client_max_body_size 2m;
+    proxy_pass ${NODE_UPSTREAM}/;
+    proxy_http_version 1.1;
+    proxy_redirect off;
+    proxy_read_timeout 60s;
+  }
+
+  # The Wharfedale web app's faucet: POST {address} → {txid}.
+  location = /api/faucet {
+    limit_except GET POST { deny all; }
+    proxy_pass ${FAUCET_UPSTREAM}/api/faucet;
+    proxy_http_version 1.1;
+    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+  }
+
+  location / {
+    try_files $uri $uri/ /index.html;
+  }
+}

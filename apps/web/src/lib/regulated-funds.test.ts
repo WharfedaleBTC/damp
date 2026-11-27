@@ -13,6 +13,7 @@ const deployment = {
 function utxo(txid: string, amount: string, status: WalletSyncUtxo["status"] = "confirmed"): WalletSyncUtxo {
   return {
     source: "holder",
+    deploymentId: deployment.deploymentId,
     txid,
     vout: 0,
     assetId: deployment.regulatedAsset,

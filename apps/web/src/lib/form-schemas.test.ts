@@ -1,18 +1,18 @@
 import { describe, expect, it } from "vitest";
 
-import { bootstrapRecoverySchema, displaySupplyToBaseUnits, reissueSchema, sendSchema, setupFormDefaults, setupSchema } from "./form-schemas";
-import { maximumAssetBaseUnits, protocolId } from "./domain";
+import { bootstrapRecoverySchema, displaySupplyToBaseUnits, maximumDisplaySupply, reissueSchema, sendSchema, setupFormDefaults, setupSchema } from "./form-schemas";
+import { maximumIssuanceBaseUnits, protocolId } from "./domain";
 
 describe("workflow field validation", () => {
   it("returns setup errors on the exact fields that need correction", () => {
-    const result = setupSchema.safeParse({ name: "", ticker: "", precision: 9, supply: "0", supplyMode: "fixed", network: "liquid-testnet" });
+    const result = setupSchema.safeParse({ name: "", ticker: "", precision: 9, supply: "0", supplyMode: "fixed", network: "wharfedale/0202020202020202020202020202020202020202020202020202020202020202" });
     expect(result.success).toBe(false);
     if (!result.success) expect(new Set(result.error.issues.map((issue) => issue.path[0]))).toEqual(new Set(["name", "ticker", "precision", "supply"]));
   });
 
-  it("defaults new setup to the connected signer network", () => {
-    expect(setupFormDefaults("elements-regtest").network).toBe("elements-regtest");
-    expect(setupFormDefaults("liquid-testnet").network).toBe("liquid-testnet");
+  it("defaults new setup to the configured Wharfedale network", () => {
+    expect(setupFormDefaults().network).toBe("wharfedale/0202020202020202020202020202020202020202020202020202020202020202");
+    expect(setupSchema.safeParse({ ...setupFormDefaults(), name: "A", ticker: "A", supply: "1", network: "liquid-testnet" }).success).toBe(false);
   });
 
   it("accepts only the current recovery format", () => {
@@ -23,7 +23,7 @@ describe("workflow field validation", () => {
       precision: 0,
       supply: "1000",
       supplyMode: "issuer-managed",
-      network: "liquid-testnet",
+      network: "wharfedale/0202020202020202020202020202020202020202020202020202020202020202",
       deploymentSalt: "11".repeat(32),
       policyAsset: "22".repeat(32),
       fundingAddresses: ["address-one-is-long-enough", "address-two-is-long-enough"],
@@ -38,15 +38,23 @@ describe("workflow field validation", () => {
     expect(displaySupplyToBaseUnits("1", 8)).toBe(100_000_000n);
   });
 
-  it("rejects a display supply above the application amount cap", () => {
-    expect(displaySupplyToBaseUnits(maximumAssetBaseUnits.toString(), 0)).toBe(maximumAssetBaseUnits);
-    expect(() => displaySupplyToBaseUnits("184467440738", 8)).toThrow(/too large/i);
-    expect(setupSchema.safeParse({ name: "Asset", ticker: "AST", precision: 8, supply: "184467440738", supplyMode: "fixed", network: "liquid-testnet" }).error?.issues[0]?.path).toEqual(["supply"]);
+  it("caps one issuance at Wharfedale's MAX_MONEY", () => {
+    expect(displaySupplyToBaseUnits("21000000", 8)).toBe(maximumIssuanceBaseUnits);
+    expect(displaySupplyToBaseUnits("2100000000000000", 0)).toBe(maximumIssuanceBaseUnits);
+    expect(maximumDisplaySupply(2)).toBe(21_000_000_000_000n);
+    expect(() => displaySupplyToBaseUnits("21000001", 8)).toThrow(/at most 21000000 per issuance at 8 decimals/);
+    expect(() => displaySupplyToBaseUnits("2100000000000001", 0)).toThrow(/too large/i);
+    expect(setupSchema.safeParse({ name: "Asset", ticker: "AST", precision: 8, supply: "21000001", supplyMode: "fixed", network: "wharfedale/0202020202020202020202020202020202020202020202020202020202020202" }).error?.issues[0]?.path).toEqual(["supply"]);
   });
 
   it("rejects zero/fractional reissuance base units with a useful field message", () => {
     expect(reissueSchema.safeParse({ amount: "0" }).error?.issues[0]?.message).toMatch(/positive whole number/);
     expect(reissueSchema.safeParse({ amount: "1.5" }).success).toBe(false);
+  });
+
+  it("caps one reissuance at Wharfedale's MAX_MONEY", () => {
+    expect(reissueSchema.safeParse({ amount: maximumIssuanceBaseUnits.toString() }).success).toBe(true);
+    expect(reissueSchema.safeParse({ amount: (maximumIssuanceBaseUnits + 1n).toString() }).error?.issues[0]?.message).toMatch(/at most 2100000000000000 base units/);
   });
 
   it("validates send recipient and decimal amount independently", () => {

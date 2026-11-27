@@ -9,24 +9,19 @@ import type {
   PolicySnapshot,
   TreeDepth,
 } from "./domain";
-import {
-  deriveSignerPublicIdentity,
-  loadDebugSignerProfiles,
-  normalizeDebugSignerMnemonic,
-  removeDebugSignerProfile,
-  renameDebugSignerProfile,
-  saveDebugSignerProfiles,
-  signerProfileId,
-  upsertDebugSignerProfile,
-  type SignerProfile,
-  type StoredDebugSignerProfile,
-} from "./signer-profiles";
-export type { SignerProfile } from "./signer-profiles";
+import { hexToBytes, sha256Hex } from "./bytes";
+import { configuredNetwork, type Network } from "./runtime-config";
+import { activeWallet, normalizePhrase, subscribeWallets } from "./wallets";
 
 type SignerModule = typeof import("../generated/damp-signer/simplicity_damp_signer");
-export type SignerNetwork = DeploymentManifest["network"];
+export type SignerNetwork = Network;
 
 export type WalletKeyLocator = { branch: number; index: number };
+/**
+ * The wallet's one key, m/86'/1'/0'/0/0: the same key and address as the Wharfedale web wallet
+ * for the same phrase. The signer pays every wallet output (change, splits) to it.
+ */
+export const WALLET_KEY: WalletKeyLocator = Object.freeze({ branch: 0, index: 0 });
 export type HolderKeyLocator = { derivationIndex: number; ownerPublicKey: string };
 export type Utxo = {
   txid: string;
@@ -119,21 +114,45 @@ export type DerivedWalletAddress = {
   scriptPubkey: string;
 };
 
+/**
+ * The signer of the active browser wallet. `profileId` is a collision-resistant public identity
+ * of the wallet (network and wallet script), keying receipts, drafts and wallet snapshots.
+ */
 export type SignerState = {
   connected: boolean;
+  /** The active wallet's name; set while it is being opened too. */
+  walletName?: string;
   fingerprint?: string;
   network?: SignerNetwork;
   profileId?: string;
   walletReady: boolean;
-  profiles: SignerProfile[];
+  opening?: boolean;
+  error?: string;
 };
+
+const profileIdPattern = /^wharfedale\/[0-9a-f]{64}:[0-9a-f]{64}$/;
+
+/**
+ * Where the signer finds the active wallet: DAMP's own browser store by default, or a host app's
+ * (the Wharfedale web app hands over its phrase wallets). `active()` is a wallet with a phrase,
+ * or null; `subscribe` fires whenever it may have changed.
+ */
+export type SignerWalletSource = {
+  active(): { name: string; phrase: string } | null;
+  subscribe(listener: () => void): () => void;
+};
+
+let walletSource: SignerWalletSource = { active: () => activeWallet(), subscribe: subscribeWallets };
+
+/** Use a host app's wallets. Call before `startWalletSigner`. */
+export function setSignerWalletSource(source: SignerWalletSource) {
+  walletSource = source;
+}
 
 let modulePromise: Promise<SignerModule> | undefined;
 let signer: WasmDampSigner | undefined;
-const signerSessions = new Map<string, WasmDampSigner>();
-let debugProfiles: StoredDebugSignerProfile[] = loadDebugSignerProfiles();
-let activeProfileId: string | undefined;
-let state: SignerState = { connected: false, walletReady: false, profiles: profileSnapshot() };
+let signerPhrase: string | undefined;
+let state: SignerState = { connected: false, walletReady: false };
 let signerRevision = 0;
 let activationRevision = 0;
 const listeners = new Set<() => void>();
@@ -149,33 +168,14 @@ async function loadModule() {
       // Clearing the rejected promise lets an explicit retry load a fresh WASM module instance.
       modulePromise = undefined;
       const reason = userFacingError(error);
-      throw new Error(`The LWK signer module could not be initialized: ${reason}`);
+      throw new Error(`The DAMP signer module could not be initialized: ${reason}`);
     });
   return modulePromise;
 }
 
-function profileSnapshot(): SignerProfile[] {
-  return debugProfiles.map((profile) => ({
-    id: profile.id,
-    publicIdentity: profile.publicIdentity,
-    fingerprint: profile.fingerprint,
-    network: profile.network,
-    label: profile.label,
-    active: profile.id === activeProfileId,
-  }));
-}
-
-function persistProfiles(profiles: StoredDebugSignerProfile[]) {
-  try {
-    saveDebugSignerProfiles(profiles);
-  } catch {
-    throw new Error("The test-only debug signer profiles could not be saved in this browser.");
-  }
-}
-
-function publish(next: Omit<SignerState, "profiles">, sessionChanged = true) {
+function publish(next: SignerState, sessionChanged = true) {
   if (sessionChanged) signerRevision += 1;
-  state = { ...next, profiles: profileSnapshot() };
+  state = next;
   for (const listener of listeners) listener();
 }
 
@@ -189,165 +189,171 @@ export function signerSessionRevision() {
 
 export function subscribeSigner(listener: () => void) {
   listeners.add(listener);
-  return () => listeners.delete(listener);
+  return () => {
+    listeners.delete(listener);
+  };
 }
 
-async function createDebugSignerCandidate(mnemonic: string, network: SignerNetwork) {
-  const words = normalizeDebugSignerMnemonic(mnemonic);
-  if (!words) throw new Error("Enter a BIP39 recovery phrase.");
+/**
+ * The wallet's public identity: SHA-256 over a domain tag, the network and the wallet script.
+ * The BIP32 fingerprint is only a display hint.
+ */
+export async function deriveSignerPublicIdentity(scriptPubkey: string, network: SignerNetwork) {
+  if (!/^(?:[0-9a-f]{2})+$/.test(scriptPubkey)) {
+    throw new Error("Signer returned an invalid public wallet script.");
+  }
+  const domain = new TextEncoder().encode(`simplicity-damp/signer-profile/v1\0${network}\0`);
+  const script = hexToBytes(scriptPubkey);
+  const material = new Uint8Array(domain.byteLength + script.byteLength);
+  material.set(domain);
+  material.set(script, domain.byteLength);
+  return sha256Hex(material);
+}
+
+export function signerProfileId(publicIdentity: string, network: SignerNetwork) {
+  const id = `${network}:${publicIdentity}`;
+  if (!profileIdPattern.test(id)) throw new Error("Invalid wallet identity.");
+  return id;
+}
+
+const phraseLengths = new Set([12, 15, 18, 21, 24]);
+
+/**
+ * Checks a BIP39 recovery phrase (word count, word list and checksum) with the signer and
+ * returns it normalized. DAMP derives its wallet, holder and issuer keys from the phrase.
+ */
+export async function validatePhrase(text: string) {
+  const phrase = normalizePhrase(text);
+  if (!phrase) throw new Error("Enter a recovery phrase.");
+  if (!phraseLengths.has(phrase.split(" ").length)) throw new Error("A recovery phrase has 12, 15, 18, 21 or 24 words.");
   const module = await loadModule();
-  const candidate = new module.DampSigner(words, network);
-  let info: { fingerprint: string };
+  let candidate: WasmDampSigner;
   try {
-    info = candidate.info() as { fingerprint: string };
-    const identityAddress = candidate.deriveWalletAddress(0, 0) as DerivedWalletAddress;
-    const publicIdentity = await deriveSignerPublicIdentity(identityAddress.scriptPubkey, network);
-    return {
-      candidate,
-      debugMnemonic: words,
-      id: signerProfileId(publicIdentity, network),
-      info,
-      publicIdentity,
-    };
+    candidate = new module.DampSigner(phrase, configuredNetwork());
+  } catch {
+    throw new Error("Not a valid recovery phrase: check the words and their order.");
+  }
+  candidate.free();
+  return phrase;
+}
+
+async function openSigner(phrase: string, network: SignerNetwork) {
+  const module = await loadModule();
+  const candidate = new module.DampSigner(phrase, network);
+  try {
+    const info = candidate.info() as { fingerprint: string };
+    const address = candidate.deriveWalletAddress(WALLET_KEY.branch, WALLET_KEY.index) as DerivedWalletAddress;
+    const profileId = signerProfileId(await deriveSignerPublicIdentity(address.scriptPubkey, network), network);
+    return { candidate, info, profileId };
   } catch (error) {
     candidate.free();
     throw error;
   }
 }
 
-export async function connectSigner(
-  mnemonic: string,
-  network: SignerNetwork,
-  options: { label?: string } = {},
-) {
+/** Opens a signer for the active browser wallet, replacing the previous one. */
+async function openActiveWallet() {
+  const wallet = walletSource.active();
   const request = ++activationRevision;
-  const created = await createDebugSignerCandidate(mnemonic, network);
-  const { candidate, debugMnemonic, id, info, publicIdentity } = created;
-  if (request !== activationRevision) {
-    candidate.free();
-    throw new Error("Another signer profile selection replaced this request.");
+  if (!wallet) {
+    signer?.free();
+    signer = undefined;
+    signerPhrase = undefined;
+    if (state.connected || state.walletName || state.error) publish({ connected: false, walletReady: false });
+    return;
   }
-  let nextProfiles: StoredDebugSignerProfile[];
+  if (signer && signerPhrase === wallet.phrase) {
+    if (state.walletName !== wallet.name) publish({ ...state, walletName: wallet.name }, false);
+    return;
+  }
+  signer?.free();
+  signer = undefined;
+  signerPhrase = undefined;
+  publish({ connected: false, walletReady: false, walletName: wallet.name, opening: true });
+  const network = configuredNetwork();
   try {
-    nextProfiles = upsertDebugSignerProfile(debugProfiles, {
-      id,
-      publicIdentity,
-      fingerprint: info.fingerprint,
+    const opened = await openSigner(wallet.phrase, network);
+    if (request !== activationRevision) {
+      opened.candidate.free();
+      return;
+    }
+    signer = opened.candidate;
+    signerPhrase = wallet.phrase;
+    publish({
+      connected: true,
+      walletName: wallet.name,
+      fingerprint: opened.info.fingerprint,
       network,
-      label: options.label,
-      debugMnemonic,
+      profileId: opened.profileId,
+      walletReady: false,
     });
   } catch (error) {
-    candidate.free();
-    throw error;
+    if (request !== activationRevision) return;
+    publish({ connected: false, walletReady: false, walletName: wallet.name, error: userFacingError(error) });
   }
-  const existingSession = signerSessions.get(id);
-  if (existingSession) candidate.free();
-  else signerSessions.set(id, candidate);
-  try {
-    persistProfiles(nextProfiles);
-  } catch (error) {
-    if (!existingSession) {
-      signerSessions.delete(id);
-      candidate.free();
-    }
-    throw error;
-  }
-  debugProfiles = nextProfiles;
-  activeProfileId = id;
-  signer = signerSessions.get(id);
-  publish({ connected: true, fingerprint: info.fingerprint, network, profileId: id, walletReady: false });
-  return info;
 }
 
-export function disconnectSigner() {
-  activationRevision += 1;
-  for (const session of signerSessions.values()) session.free();
-  signerSessions.clear();
-  signer = undefined;
-  activeProfileId = undefined;
-  publish({ connected: false, walletReady: false });
+/** Opens the active wallet now, and again whenever the stored wallets change. */
+export function startWalletSigner() {
+  void openActiveWallet();
+  return walletSource.subscribe(() => void openActiveWallet());
 }
 
-export async function switchSignerProfile(id: string, requiredNetwork?: SignerNetwork) {
-  const request = ++activationRevision;
-  const profile = debugProfiles.find((candidate) => candidate.id === id);
-  if (!profile) throw new Error("Unknown signer profile.");
-  if (requiredNetwork && profile.network !== requiredNetwork) {
-    throw new Error(`This deployment requires ${requiredNetwork}; the selected profile uses ${profile.network}.`);
-  }
-  let next = signerSessions.get(id);
-  if (!next) {
-    const restored = await createDebugSignerCandidate(profile.debugMnemonic, profile.network);
-    if (request !== activationRevision) {
-      restored.candidate.free();
-      throw new Error("Another signer profile selection replaced this request.");
-    }
-    if (
-      restored.id !== profile.id
-      || restored.publicIdentity !== profile.publicIdentity
-      || restored.info.fingerprint !== profile.fingerprint
-    ) {
-      restored.candidate.free();
-      throw new Error("Stored debug signer material does not match its profile identity.");
-    }
-    signerSessions.set(id, restored.candidate);
-    next = restored.candidate;
-  }
-  if (activeProfileId === id && signer === next) return profile;
-  activeProfileId = id;
-  signer = next;
-  publish({ connected: true, fingerprint: profile.fingerprint, network: profile.network, profileId: id, walletReady: false });
-  return profile;
-}
-
-export function renameSignerProfile(id: string, label: string) {
-  const nextProfiles = renameDebugSignerProfile(debugProfiles, id, label);
-  persistProfiles(nextProfiles);
-  debugProfiles = nextProfiles;
-  const { profiles: _profiles, ...current } = state;
-  publish(current, false);
-}
-
-export function removeSignerProfile(id: string) {
-  activationRevision += 1;
-  const nextProfiles = removeDebugSignerProfile(debugProfiles, id);
-  persistProfiles(nextProfiles);
-  debugProfiles = nextProfiles;
-  const removed = signerSessions.get(id);
-  removed?.free();
-  signerSessions.delete(id);
-  if (activeProfileId === id) {
-    activeProfileId = undefined;
-    signer = undefined;
-    publish({ connected: false, walletReady: false });
-  } else {
-    const { profiles: _profiles, ...current } = state;
-    publish(current, false);
-  }
+/** Retry opening the active wallet after a failure (for example the signer module failed to load). */
+export function retryWalletSigner() {
+  signerPhrase = undefined;
+  void openActiveWallet();
 }
 
 export function markSignerWalletReady(profileId: string, network: SignerNetwork) {
   if (!state.connected || state.profileId !== profileId || state.network !== network || state.walletReady) return false;
-  const { profiles: _profiles, ...current } = state;
-  publish({ ...current, walletReady: true }, false);
+  publish({ ...state, walletReady: true }, false);
   return true;
 }
 
+/** A fresh 12-word BIP39 phrase. */
 export async function generateMnemonic() {
   return (await loadModule()).generateMnemonic();
 }
 
 export function requireSigner(network?: SignerNetwork) {
-  if (!signer) throw new Error("Connect the DAMP signer first.");
+  if (!signer) throw new Error("Open a wallet first.");
   if (network && state.network !== network) {
-    throw new Error(`Reconnect the DAMP signer for ${network}.`);
+    throw new Error(`This wallet is open for another network; it needs ${network}.`);
   }
   return signer;
 }
 
 export function exportAuditCredentials(deployment: DeploymentManifest, issuerTransactions: string[]): string {
   return requireSigner(deployment.network).exportAuditCredentials({ deployment, issuerTransactions });
+}
+
+/**
+ * One audit operation with credentials from `exportAuditCredentials`, which stay in this page:
+ * `recover-audit` (a transfer's confidential amounts), `issuer-opening` (an issuer output) or
+ * `holder-address` (the issuer's own holder covenant).
+ */
+export async function executeAuditCredentials<T>(credentials: string, operation: string, request: unknown): Promise<T> {
+  const module = await loadModule() as unknown as { executeAuditCredentials: (credentials: string, operation: string, request: unknown) => unknown };
+  return plainJson(module.executeAuditCredentials(credentials, operation, request)) as T;
+}
+
+/** serde-wasm-bindgen returns JSON objects as `Map`s; turn them into plain objects. */
+export function plainJson(value: unknown): unknown {
+  if (value instanceof Map) return Object.fromEntries([...value].map(([key, item]) => [key, plainJson(item)]));
+  if (Array.isArray(value)) return value.map(plainJson);
+  return value;
+}
+
+/** Inputs and outputs as public chain data, with any explicit amounts. */
+export type PublicTransactionView = {
+  txid: string;
+  inputs: Array<{ outpoint: string; issuance: { asset: string; reissuance: boolean } | null; leaf: string | null }>;
+  outputs: Array<{ outpoint: string; asset: string | null; amount: string | null; scriptPubkey: string; unspendable: boolean }>;
+};
+
+export async function inspectPublicTransactionView(transaction: string): Promise<PublicTransactionView> {
+  return (await loadModule()).inspectPublicTransaction(transaction) as PublicTransactionView;
 }
 
 export async function inspectPublicTransaction(transaction: string): Promise<{
@@ -360,17 +366,14 @@ export async function inspectPublicTransaction(transaction: string): Promise<{
 function requireReadySigner(network?: SignerNetwork) {
   const active = requireSigner(network);
   if (!state.walletReady) {
-    throw new Error("Wait for this signer profile to finish a fresh wallet synchronization before signing.");
+    throw new Error("Wait for the wallet to finish synchronizing before signing.");
   }
   return active;
 }
 
-export async function deriveWalletAddress(
-  branch: number,
-  index: number,
-  network?: SignerNetwork,
-) {
-  return requireSigner(network).deriveWalletAddress(branch, index) as DerivedWalletAddress;
+/** The wallet's one address (m/86'/1'/0'/0/0, confidential `wfc1…`): fees, change and faucet funds. */
+export async function deriveWalletAddress(network?: SignerNetwork) {
+  return requireSigner(network).deriveWalletAddress(WALLET_KEY.branch, WALLET_KEY.index) as DerivedWalletAddress;
 }
 
 export async function deriveDampKey(
@@ -397,6 +400,19 @@ export async function deriveHolderAddress(deployment: DeploymentManifest) {
 
 export async function validateRecipientAddress(deployment: DeploymentManifest, address: string) {
   return requireSigner(deployment.network).validateRecipientAddress(deployment, address) as string;
+}
+
+/**
+ * The issuer's signature over a registry file (its path and canonical bytes), which the registry
+ * service requires to publish it. Fails unless the active wallet holds the deployment's issuer key.
+ */
+export async function signRegistryPublication(input: {
+  deployment: DeploymentManifest;
+  issuerDerivationIndex: number;
+  path: string;
+  content: string;
+}) {
+  return requireSigner(input.deployment.network).signRegistryPublication(input);
 }
 
 export async function bootstrap(input: {
@@ -445,6 +461,36 @@ export async function signPolicyUpdate(input: {
   issuerDerivationIndex: number;
 }) {
   return requireReadySigner(input.deployment.network).signPolicyUpdate(input) as SignedOperation;
+}
+
+/** Moves the verifier output from `currentPolicy`'s verifier to the pause output. */
+export async function signPause(input: {
+  deployment: DeploymentManifest;
+  currentPolicy: PolicySnapshot;
+  verifierUtxo: Utxo;
+  feeUtxos: Utxo[];
+  fee: string;
+  issuerDerivationIndex: number;
+}) {
+  return (requireReadySigner(input.deployment.network) as unknown as { signPause(value: unknown): unknown }).signPause(input) as SignedOperation;
+}
+
+/** Moves the verifier output from the pause output back under `policy`. */
+export async function signResume(input: {
+  deployment: DeploymentManifest;
+  policy: PolicySnapshot;
+  verifierUtxo: Utxo;
+  feeUtxos: Utxo[];
+  fee: string;
+  issuerDerivationIndex: number;
+}) {
+  return (requireReadySigner(input.deployment.network) as unknown as { signResume(value: unknown): unknown }).signResume(input) as SignedOperation;
+}
+
+/** The deployment's pause output script, hex. */
+export async function pauseScript(deployment: DeploymentManifest): Promise<string> {
+  const module = await loadModule() as unknown as { pauseScript(deployment: unknown): string };
+  return module.pauseScript(deployment);
 }
 
 export async function reissue(input: {

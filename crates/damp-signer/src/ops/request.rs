@@ -58,6 +58,41 @@ pub struct PolicyUpdateRequest {
     pub issuer_derivation_index: KeyIndex,
 }
 
+/// Pause transfers: move the verifier output from `current_policy`'s verifier to the pause output.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct PauseRequest {
+    pub deployment: DeploymentManifest,
+    pub current_policy: PolicySnapshot,
+    pub verifier_utxo: Utxo,
+    pub fee_utxos: Vec<Utxo>,
+    pub fee: Amount,
+    pub issuer_derivation_index: KeyIndex,
+}
+
+/// Resume transfers: move the verifier output from the pause output back under `policy`.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ResumeRequest {
+    pub deployment: DeploymentManifest,
+    pub policy: PolicySnapshot,
+    pub verifier_utxo: Utxo,
+    pub fee_utxos: Vec<Utxo>,
+    pub fee: Amount,
+    pub issuer_derivation_index: KeyIndex,
+}
+
+/// A registry file to sign for publication: its path, its canonical bytes, and the deployment
+/// whose issuer key signs it.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct PublicationRequest {
+    pub deployment: DeploymentManifest,
+    pub issuer_derivation_index: KeyIndex,
+    pub path: String,
+    pub content: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct BootstrapRequest {

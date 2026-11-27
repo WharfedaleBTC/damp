@@ -1,7 +1,7 @@
 import { buildBlacklist, preparePolicy, validatePolicySnapshot } from "./damp-signer";
 import type { BlacklistEntry, Deployment, PolicySnapshot } from "./domain";
 import { policySnapshotSchema, publicManifest, smallestTreeDepth } from "./domain";
-import { canonicalRegistryContent, fetchCanonicalRegistryFile, registryPathForVerifierScript, registryPathForVerifierScriptHash } from "./github";
+import { canonicalRegistryContent, fetchCanonicalRegistryFile, registryPathForVerifierScript, registryPathForVerifierScriptHash } from "./registry";
 import { sha256Hex } from "./bytes";
 export { sha256Hex } from "./bytes";
 import { putPolicySnapshot } from "./store";
@@ -12,8 +12,8 @@ export async function resolvePolicySnapshot(
 ): Promise<PolicySnapshot> {
   const verifierScriptHash = await sha256Hex(liveVerifierScript);
   const path = await registryPathForVerifierScript(deployment.deploymentId, liveVerifierScript);
-  const raw = await fetchCanonicalRegistryFile(path, fetch, deployment.registryRepository);
-  if (!raw) throw new Error("The live verifier policy is not published in the canonical registry.");
+  const raw = await fetchCanonicalRegistryFile(path);
+  if (!raw) throw new Error("The live verifier policy is not published in the registry.");
   const snapshot = policySnapshotSchema.parse(JSON.parse(raw));
   if (raw !== canonicalRegistryContent(snapshot)) {
     throw new Error("The live verifier policy is not encoded as canonical registry bytes.");
@@ -22,7 +22,7 @@ export async function resolvePolicySnapshot(
   if (snapshot.verifierScriptPubkey !== liveVerifierScript) throw new Error("Policy script does not match the live anchor.");
   await validatePolicySnapshot(snapshot);
   await validateBundledPolicy(deployment, snapshot);
-  await putPolicySnapshot(snapshot, verifierScriptHash, deployment.registryRepository);
+  await putPolicySnapshot(snapshot, verifierScriptHash);
   return snapshot;
 }
 
@@ -38,8 +38,8 @@ export async function resolvePolicyHistory(
     const parentPolicyRoot = child.parentPolicyRoot;
     if (!parentScriptHash || !parentPolicyRoot) throw new Error("Policy history is missing a predecessor commitment.");
     const path = registryPathForVerifierScriptHash(deployment.deploymentId, parentScriptHash);
-    const raw = await fetchCanonicalRegistryFile(path, fetch, deployment.registryRepository);
-    if (!raw) throw new Error(`Policy predecessor for sequence ${child.sequence} is not published in the canonical registry.`);
+    const raw = await fetchCanonicalRegistryFile(path);
+    if (!raw) throw new Error(`Policy predecessor for sequence ${child.sequence} is not published in the registry.`);
     const parent = policySnapshotSchema.parse(JSON.parse(raw));
     if (raw !== canonicalRegistryContent(parent)) throw new Error("A policy predecessor is not encoded as canonical registry bytes.");
     if (parent.deploymentId !== deployment.deploymentId || parent.protocol !== deployment.protocol) {
@@ -53,7 +53,7 @@ export async function resolvePolicyHistory(
     }
     await validatePolicySnapshot(parent);
     await validateBundledPolicy(deployment, parent);
-    await putPolicySnapshot(parent, parentScriptHash, deployment.registryRepository);
+    await putPolicySnapshot(parent, parentScriptHash);
     history.unshift(parent);
     child = parent;
   }

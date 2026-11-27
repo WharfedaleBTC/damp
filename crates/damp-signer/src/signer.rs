@@ -1,12 +1,12 @@
+use crate::seed::Seed;
 use damp_core::registry::DeploymentManifest;
-use lwk_signer::SwSigner;
 
 use crate::keys::info::{DerivedDampKey, DerivedHolderAddress, DerivedWalletAddress, SignerInfo};
 use crate::keys::{KeyIndex, KeyRole, WalletBranch};
 use crate::network::DeploymentNetwork;
 use crate::ops::request::{
-    BootstrapRequest, PolicyUpdateRequest, PreparePolicyRequest, ReissuanceRequest,
-    SplitFundingRequest, TransferRequest,
+    BootstrapRequest, PolicyUpdateRequest, PreparePolicyRequest, PublicationRequest,
+    ReissuanceRequest, SplitFundingRequest, TransferRequest,
 };
 use crate::ops::review::{BootstrapResult, PreparedPolicy, SignedOperation, SplitFundingResult};
 use crate::ops::{bootstrap, policy_update, reissuance, split, transfer};
@@ -15,7 +15,7 @@ use crate::{Error, SIGNER_SDK_VERSION, keys, transaction};
 
 /// A test-network signer. Debug output excludes signing and blinding material.
 pub struct Signer {
-    pub(crate) inner: SwSigner,
+    pub(crate) inner: Seed,
     pub(crate) network: DeploymentNetwork,
 }
 
@@ -43,7 +43,7 @@ impl Signer {
     /// # Errors
     /// Returns `Error::Mnemonic` when the wallet seed cannot be constructed.
     pub fn new(mnemonic: &str, network: DeploymentNetwork) -> Result<Self, Error> {
-        let inner = SwSigner::new(mnemonic, false).map_err(|_| Error::Mnemonic)?;
+        let inner = Seed::new(mnemonic).map_err(|_| Error::Mnemonic)?;
         Ok(Self { inner, network })
     }
 
@@ -135,9 +135,58 @@ impl Signer {
             .map_err(|error| Error::operation("reissuance", error))
     }
 
+    pub fn pause(
+        &self,
+        request: crate::ops::request::PauseRequest,
+    ) -> Result<SignedOperation, Error> {
+        crate::ops::pause::sign_pause(&self.inner, self.network, request)
+            .map_err(|error| Error::operation("pause", error))
+    }
+
+    pub fn resume(
+        &self,
+        request: crate::ops::request::ResumeRequest,
+    ) -> Result<SignedOperation, Error> {
+        crate::ops::pause::sign_resume(&self.inner, self.network, request)
+            .map_err(|error| Error::operation("resume", error))
+    }
+
     pub fn update_policy(&self, request: PolicyUpdateRequest) -> Result<SignedOperation, Error> {
         policy_update::sign_policy_update(&self.inner, self.network, request)
             .map_err(|error| Error::operation("policy update", error))
+    }
+
+    /// Signs a registry file for publication (`damp_core::registry::publication`) with the
+    /// deployment's issuer key: the hex of a 64-byte BIP340 signature.
+    ///
+    /// # Errors
+    /// Fails when the derivation index does not give the deployment's issuer key.
+    pub fn sign_publication(&self, request: &PublicationRequest) -> Result<String, Error> {
+        let (_, issuer) = keys::derive_xprv(
+            &self.inner,
+            KeyRole::Issuer,
+            request.issuer_derivation_index,
+        )
+        .map_err(Error::Derivation)?;
+        if keys::xonly_from_xprv(&issuer) != request.deployment.issuer_public_key().public_key() {
+            return Err(Error::operation(
+                "registry publication",
+                anyhow::anyhow!("this wallet does not hold the deployment's issuer key"),
+            ));
+        }
+        let keypair = elements::secp256k1_zkp::Keypair::from_secret_key(
+            elements::secp256k1_zkp::SECP256K1,
+            &issuer.secret_key(),
+        );
+        let message = elements::secp256k1_zkp::Message::from_digest(
+            damp_core::registry::publication::publication_message(
+                &request.path,
+                request.content.as_bytes(),
+            ),
+        );
+        let signature =
+            elements::secp256k1_zkp::SECP256K1.sign_schnorr_no_aux_rand(&message, &keypair);
+        Ok(hex::encode(signature.as_ref()))
     }
 
     pub fn split_funding(&self, request: SplitFundingRequest) -> Result<SplitFundingResult, Error> {

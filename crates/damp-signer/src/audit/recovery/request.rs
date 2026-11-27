@@ -3,7 +3,7 @@ use damp_core::{
     native_audit::RecoveryBound,
     registry::{DeploymentManifest, PolicySnapshot},
 };
-use elements::{TxOut, hashes::Hash as _};
+use elements::TxOut;
 use serde::Deserialize;
 use std::collections::BTreeMap;
 

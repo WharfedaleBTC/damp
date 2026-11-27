@@ -5,6 +5,16 @@ use elements::{Transaction, TxOut};
 
 pub(crate) const MAX_EXPLICIT_MONEY: u64 = 2_100_000_000_000_000;
 
+/// Wharfedale rejects an explicit issuance amount above `MAX_MONEY` for every asset (Elements
+/// caps only the pegged asset there), and DAMP issuances are explicit.
+pub(crate) fn ensure_issuance_amount(amount: u64) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        amount <= MAX_EXPLICIT_MONEY,
+        "an issuance can create at most {MAX_EXPLICIT_MONEY} base units on Wharfedale"
+    );
+    Ok(())
+}
+
 /// Verify all confidential proofs and the transaction-wide value balance before returning a
 /// signer artifact. Explicit zero-valued issuance fields are invalid in Elements consensus, so
 /// reject them explicitly instead of allowing the upstream convenience verifier to panic while
@@ -32,13 +42,13 @@ pub fn verify_transaction_amounts(
                     input.asset_issuance.amount,
                     issued_asset,
                     "issued asset",
-                    input.witness.amount_rangeproof.is_some(),
+                    !input.witness.amount_rangeproof.is_empty(),
                 ),
                 (
                     input.asset_issuance.inflation_keys,
                     token_asset,
                     "reissuance token",
-                    input.witness.inflation_keys_rangeproof.is_some(),
+                    !input.witness.inflation_keys_rangeproof.is_empty(),
                 ),
             ] {
                 anyhow::ensure!(
@@ -104,7 +114,7 @@ pub fn verify_transaction_amounts(
                 .with_context(|| format!("output {index} has an invalid value range proof"))?;
         } else {
             anyhow::ensure!(
-                output.witness.rangeproof.is_none(),
+                output.witness.rangeproof.is_empty(),
                 "output {index} has a range proof for an explicit value"
             );
         }
@@ -119,7 +129,7 @@ pub fn verify_transaction_amounts(
             );
         } else {
             anyhow::ensure!(
-                output.witness.surjection_proof.is_none(),
+                output.witness.surjection_proof.is_empty(),
                 "output {index} has a surjection proof for an explicit asset"
             );
         }

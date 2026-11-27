@@ -4,17 +4,20 @@ import { Link } from "@tanstack/react-router";
 import { zodResolver } from "@hookform/resolvers/zod";
 import { useForm } from "react-hook-form";
 import { z } from "zod";
-import { AlertTriangle, ArrowRight, Check, ClipboardCopy, Download, ExternalLink, Fuel, GitPullRequest, Info, ListFilter, Minus, Plus, RefreshCw, Rocket, ShieldCheck, Upload } from "lucide-react";
+import { ArrowRight, ClipboardCopy, Download, ExternalLink, Plus, RefreshCw, ShieldCheck } from "lucide-react";
 
-import { AppShell, BackLink, Panel, Pill, SafetyNote, SectionHeading, TechnicalDetails } from "../components/ui";
-import { RegtestProviderSettings } from "../components/regtest-provider-settings";
+import { AppShell, DetailList, Hash, Pill, SectionHeading, TechnicalDetails } from "../components/ui";
 import { BlacklistTable } from "../components/blacklist-table";
 import { AdminStatusStrip } from "../components/admin-status-strip";
 import { BootstrapRegistryState } from "../components/bootstrap-registry-state";
-import { CopyableAddress } from "../components/copyable-address";
 import { FundingSplitDialog } from "../components/funding-split-dialog";
 import { OperationReceiptPanel } from "../components/operation-receipt";
-import { RegistryPathRow } from "../components/registry-path-row";
+import { RegistryPathRow, RegistryPublishNote } from "../components/registry-path-row";
+import { publishWithIssuerKey } from "../lib/registry-publish";
+import { SupplyHistory, SupplySummary } from "./supply-history";
+import { BlacklistHistory } from "./blacklist-history";
+import { HolderCoinPicker } from "./report";
+import { FaucetButton } from "../components/faucet-button";
 import {
   bootstrap as bootstrapDeployment,
   buildBlacklist,
@@ -27,7 +30,6 @@ import {
   validateDeployment,
   validatePolicySnapshot,
   validateRecipientAddress,
-  type DerivedWalletAddress,
 } from "../lib/damp-signer";
 import {
   broadcastTransaction,
@@ -45,6 +47,7 @@ import {
   localDeploymentSchema,
   policySnapshotSchema,
   protocolId,
+  publicationLabel,
   publicManifest,
   requireDeployment,
   requirePublishedDeployment,
@@ -53,7 +56,6 @@ import {
   userFacingError,
   type BlacklistEntry,
   type Deployment,
-  type DeploymentManifest,
   type PolicySnapshot,
 } from "../lib/domain";
 import {
@@ -69,17 +71,17 @@ import {
   validatePublicDeploymentImport,
 } from "../lib/deployment-import";
 import { AnchorConflictError, esploraUrlForDeployment, isRetryableEsploraRequest, requireFreshAnchor, traverseLiveAnchor } from "../lib/esplora";
-import { liquidTestnetFaucetUrl, nativeFeeAssetId } from "../lib/faucet";
-import { updateHolderBlacklistDraft } from "../lib/holder-blacklist-draft";
+import { faucetAvailable, nativeFeeAssetId } from "../lib/faucet";
+import { configuredNetwork, nativeTicker } from "../lib/runtime-config";
 import {
   canonicalRegistryContent,
   copyCanonicalRegistryFile,
   deploymentRegistryPath,
   downloadCanonicalRegistryFile,
+  registryIndexLists,
   registryPathForVerifierScript,
-  registryRepositoryUrlFor,
   verifyCanonicalRegistryFile,
-} from "../lib/github";
+} from "../lib/registry";
 import { buildSuccessorPolicy, resolvePolicySnapshot, sha256Hex } from "../lib/policy-registry";
 import { bytesToHex } from "../lib/bytes";
 import { downloadBlob } from "../lib/download-json";
@@ -103,13 +105,12 @@ import {
   type PolicyUpdateReceipt,
 } from "../lib/policy-update-receipt";
 import { setSignerOperationPending } from "../lib/signer-operation-state";
-import { useBaseWalletSync, useDeploymentWalletSync, walletSyncQueryKeys } from "../lib/wallet-query";
+import { useWalletSync, walletSyncQueryKeys } from "../lib/wallet-query";
 import {
   ensureSignerHolderAddress,
   issuanceFundingPlan,
   selectSpendableUtxos,
-  synchronizeBaseWallet,
-  synchronizeDeploymentWallet,
+  synchronizeWallet,
 } from "../lib/wallet-sync";
 import {
   getDraft,
@@ -124,8 +125,15 @@ const entryFormSchema = z.object({
   note: z.string().trim().max(280).optional(),
 });
 type EntryForm = z.infer<typeof entryFormSchema>;
-const issuerNetworkFee = 500n;
-const issuerNetworkFeeLabel = `${formatUnits(issuerNetworkFee, 8)} L-BTC (${issuerNetworkFee} sats)`;
+// Wharfedale fees: the signer requires 100 base units per 1000 vbytes of the final transaction.
+// Covenant spends (policy update, reissuance) are tens of thousands of vbytes; this fixed fee
+// covers up to 60k vbytes and is checked by the signer against the exact final weight.
+const issuerNetworkFee = 6_000n;
+// Bootstrap spends two wallet outputs and may need 2 base units of confidential change.
+const issuanceFundingMinimum = issuerNetworkFee + 2n;
+function issuerNetworkFeeLabel() {
+  return `${formatUnits(issuerNetworkFee, 8)} ${nativeTicker()} (${issuerNetworkFee} sats)`;
+}
 
 function useLivePolicy(deployment: Deployment | null | undefined) {
   const anchor = useQuery({
@@ -156,6 +164,9 @@ export function AdminDashboard() {
   const [message, setMessage] = useState<string>();
   const [busy, setBusy] = useState(false);
   const [activationPhase, setActivationPhase] = useState<"validating" | "broadcasting" | "confirming">();
+  /** The successor path the registry service accepted in this session. */
+  const [pendingPublished, setPendingPublished] = useState<string>();
+  const [applying, setApplying] = useState(false);
   const loadToken = useRef<symbol | undefined>(undefined);
   const activeScope = useRef<string | undefined>(undefined);
   const form = useForm<EntryForm>({ resolver: zodResolver(entryFormSchema) });
@@ -275,9 +286,6 @@ export function AdminDashboard() {
     const removedEntries = (policy.data?.entries ?? []).filter((entry) => !next.has(key(entry)));
     return { added: addedEntries.length, removed: removedEntries.length, addedEntries, removedEntries };
   }, [scopedDraft, policy.data]);
-  const pendingChanges = useMemo(() => policy.data && scopedPending
-    ? policyEntryDiff(policy.data.entries, scopedPending.entries)
-    : { added: [], removed: [] }, [policy.data, scopedPending]);
 
   function addEntry(value: EntryForm) {
     const [txid, output] = value.outpoint.split(":");
@@ -291,40 +299,11 @@ export function AdminDashboard() {
     form.reset();
   }
 
-  async function downloadPolicySnapshot() {
-    setBusy(true);
-    try {
-      const selected = requirePublishedDeployment(deployment.data);
-      const current = policy.data;
-      if (!current) throw new Error("Resolve the canonical live policy first.");
-      const scope = blacklistScope(selected.deploymentId, current.policyRoot, signerState.profileId);
-      const successor = await buildSuccessorPolicy(selected, current, scopedDraft);
-      const path = await registryPathForVerifierScript(selected.deploymentId, successor.verifierScriptPubkey);
-      requireCurrentBlacklistScope(activeScope.current, scope);
-      const downloaded = downloadCanonicalRegistryFile(path, successor);
-      setPending(successor);
-      setPendingPath(path);
-      setReviewUpdate(false);
-      await putDraft(selected.deploymentId, pendingPolicyDraftName(current.policyRoot, signerState.profileId), successor);
-      setMessage(`Downloaded ${downloaded.filename}. Add it at ${path}, merge it into the default branch, then activate.`);
-    } catch (error) {
-      setMessage(userFacingError(error));
-    } finally {
-      setBusy(false);
-    }
-  }
 
-  async function copyPendingPolicySnapshot() {
-    if (!scopedPending || !scopedPendingPath) return;
-    try {
-      await copyCanonicalRegistryFile(scopedPendingPath, scopedPending);
-      setMessage(`Copied the exact successor snapshot bytes for ${scopedPendingPath}.`);
-    } catch (error) {
-      setMessage(userFacingError(error));
-    }
-  }
 
-  async function activate() {
+
+
+  async function activate(prepared?: PolicySnapshot) {
     let attemptedScope: { deploymentId: string; policyRoot: string; signerProfileId?: string; scope: string } | undefined;
     setBusy(true);
     setActivationPhase("validating");
@@ -335,24 +314,24 @@ export function AdminDashboard() {
       if (!current || !originalAnchor) throw new Error("Resolve the canonical live policy first.");
       const scope = blacklistScope(selected.deploymentId, current.policyRoot, signerState.profileId);
       attemptedScope = { deploymentId: selected.deploymentId, policyRoot: current.policyRoot, signerProfileId: signerState.profileId, scope };
-      const successor = scopedPending ?? await getDraft<PolicySnapshot>(selected.deploymentId, pendingPolicyDraftName(current.policyRoot, signerState.profileId));
-      if (!successor) throw new Error("Download a successor snapshot first.");
+      const successor = prepared ?? scopedPending ?? await getDraft<PolicySnapshot>(selected.deploymentId, pendingPolicyDraftName(current.policyRoot, signerState.profileId));
+      if (!successor) throw new Error("Prepare the new policy first.");
       const path = await registryPathForVerifierScript(selected.deploymentId, successor.verifierScriptPubkey);
-      await verifyCanonicalRegistryFile(path, successor, fetch, selected.registryRepository);
+      await verifyCanonicalRegistryFile(path, successor);
       requireCurrentBlacklistScope(activeScope.current, scope);
       const esplora = esploraUrlForDeployment(selected);
       await requireFreshAnchor(selected, originalAnchor.live, esplora);
       const signer = signerSnapshot();
-      if (!signer.connected || !signer.profileId) throw new Error("Connect the DAMP signer first.");
+      if (!signer.connected || !signer.profileId) throw new Error("Open the issuer's wallet first.");
       const [verifierUtxo, wallet] = await Promise.all([
         liveAnchorUtxo(selected, originalAnchor.live.txid),
-        synchronizeDeploymentWallet(selected, signer.profileId),
+        synchronizeWallet({ profileId: signer.profileId, network: selected.network }),
       ]);
       const fees = selectSpendableUtxos(wallet, selected.policyAsset, "wallet");
       await requireFreshAnchor(selected, originalAnchor.live, esplora);
       requireCurrentBlacklistScope(activeScope.current, scope);
       if (selected.issuerDerivationIndex === undefined || selected.issuerProfileId !== signer.profileId) {
-        throw new Error("Attach issuer control for the active signer profile before authorizing governance.");
+        throw new Error("This wallet is not attached as the issuer. Attach issuer control in Setup first.");
       }
       const result = await signPolicyUpdate({
         deployment: publicManifest(selected),
@@ -365,7 +344,7 @@ export function AdminDashboard() {
       });
       requireCurrentBlacklistScope(activeScope.current, scope);
       if (signerSnapshot().profileId !== signer.profileId) {
-        throw new Error("The active signer profile changed before broadcast. Review the policy update again.");
+        throw new Error("The active wallet changed before broadcast. Review the policy update again.");
       }
       setActivationPhase("broadcasting");
       const broadcastTxid = await broadcastTransaction(selected, result.transaction);
@@ -390,7 +369,7 @@ export function AdminDashboard() {
       setActivationPhase("confirming");
       const winning = await waitForAnchor(selected, successor.verifierScriptPubkey);
       await putDeployment({ ...selected, activeAnchor: `${winning.live.txid}:0`, confirmations: winning.live.confirmations });
-      await putPolicySnapshot(successor, await sha256Hex(successor.verifierScriptPubkey), selected.registryRepository);
+      await putPolicySnapshot(successor, await sha256Hex(successor.verifierScriptPubkey));
       if (activeScope.current === scope) {
         setPending(undefined);
         setPendingPath(undefined);
@@ -398,7 +377,7 @@ export function AdminDashboard() {
         setLoadedScope(undefined);
         setWorkspaceReady(false);
       }
-      await Promise.all([queryClient.invalidateQueries({ queryKey: ["anchor", selected.deploymentId] }), queryClient.invalidateQueries({ queryKey: ["policy", selected.deploymentId] }), queryClient.invalidateQueries({ queryKey: deploymentQueryKeys.active }), queryClient.invalidateQueries({ queryKey: walletSyncQueryKeys.wallet(signer.profileId, selected.network) })]);
+      await Promise.all([queryClient.invalidateQueries({ queryKey: ["anchor", selected.deploymentId] }), queryClient.invalidateQueries({ queryKey: ["policy", selected.deploymentId] }), queryClient.invalidateQueries({ queryKey: ["policy-timeline", selected.deploymentId] }), queryClient.invalidateQueries({ queryKey: deploymentQueryKeys.active }), queryClient.invalidateQueries({ queryKey: walletSyncQueryKeys.wallet(signer.profileId, selected.network) })]);
       if (activeScope.current === scope) setMessage(`Policy ${successor.sequence} active at ${winning.live.txid}:0.`);
     } catch (error) {
       if (error instanceof AnchorConflictError && attemptedScope) {
@@ -414,6 +393,35 @@ export function AdminDashboard() {
       setBusy(false);
       setActivationPhase(undefined);
     }
+  }
+
+  async function applyUpdate() {
+    setBusy(true);
+    setApplying(true);
+    setMessage("Publishing the new blacklist to the registry…");
+    let successor: PolicySnapshot;
+    try {
+      const selected = requirePublishedDeployment(deployment.data);
+      const current = policy.data;
+      if (!current) throw new Error("Resolve the live policy first.");
+      const scope = blacklistScope(selected.deploymentId, current.policyRoot, signerState.profileId);
+      successor = await buildSuccessorPolicy(selected, current, scopedDraft);
+      const path = await registryPathForVerifierScript(selected.deploymentId, successor.verifierScriptPubkey);
+      requireCurrentBlacklistScope(activeScope.current, scope);
+      setPending(successor);
+      setPendingPath(path);
+      await putDraft(selected.deploymentId, pendingPolicyDraftName(current.policyRoot, signerState.profileId), successor);
+      await publishWithIssuerKey(selected, path, successor);
+      setPendingPublished(path);
+    } catch (error) {
+      setMessage(userFacingError(error));
+      setBusy(false);
+      setApplying(false);
+      return;
+    }
+    setMessage("Published. Signing the governance transaction…");
+    await activate(successor);
+    setApplying(false);
   }
 
   async function dismissPolicyReceipt() {
@@ -439,158 +447,76 @@ export function AdminDashboard() {
   }
 
   const selected = deployment.data;
+  const changeCount = changes.added + changes.removed;
   return (
-    <AppShell eyebrow="Issuer console" title="Exact-outpoint blacklist">
-      {!selected ? <div className="empty-state"><ListFilter size={24} /><h2>No active deployment</h2><p>Create or import one before editing policy.</p></div> : selected.publication !== "published" ? <div className="empty-state"><ShieldCheck size={24} /><h2>Registry publication pending</h2><p>The confirmed deployment is visible, but blacklist governance remains locked until its manifest and D4 snapshot match the canonical default branch.</p><Link className="button issuer-primary" to="/admin/setup">Finish registry publication</Link></div> : <>
+    <AppShell section={selected ? `${selected.asset.ticker} — Blacklist` : "Blacklist"} title="Blacklist" back={selected ? { to: `/asset/${selected.deploymentId}`, label: selected.asset.name } : { to: "/assets", label: "Your assets" }} lede="Block exact coins. Holders can't spend a blocked coin until you unblock it; nothing else of theirs is affected.">
+      {!selected ? <div className="notice">No deployment selected. <Link className="text-link" to="/assets">Open it from Your assets</Link>.</div> : selected.publication !== "published" ? <div className="notice">The policy is locked until the deployment's registry files are published. <Link className="text-link" to="/assets">Finish its setup</Link></div> : <div className="stack-xl">
         <AdminStatusStrip deploymentName={selected.asset.name} liveAnchorTxid={anchor.data?.live.txid} treeDepth={policy.data?.treeDepth} confirmations={anchor.data?.live.confirmations ?? 0} />
-        <div className="admin-grid">
-          <Panel className="policy-editor"><SectionHeading label="Policy entries" title={`${scopedDraft.length} exact outpoint${scopedDraft.length === 1 ? "" : "s"}`} aside={<Pill tone={changes.added || changes.removed ? "warn" : "neutral"}>{changes.added + changes.removed} changes</Pill>} />
-            <form className="inline-add-form" onSubmit={form.handleSubmit(addEntry)}><label>Exact outpoint<input aria-invalid={Boolean(form.formState.errors.outpoint)} aria-describedby={form.formState.errors.outpoint ? "blacklist-outpoint-error" : undefined} placeholder="txid:vout" spellCheck={false} {...form.register("outpoint")} /></label><label>Internal note <span>(not consensus)</span><input aria-invalid={Boolean(form.formState.errors.note)} aria-describedby={form.formState.errors.note ? "blacklist-note-error" : undefined} {...form.register("note")} /></label><button className="button issuer-primary" disabled={busy || !workspaceForCurrentPolicy} type="submit"><Plus size={16} /> Add</button>{form.formState.errors.outpoint && <small id="blacklist-outpoint-error" className="field-error form-wide">{form.formState.errors.outpoint.message}</small>}{form.formState.errors.note && <small id="blacklist-note-error" className="field-error form-wide">{form.formState.errors.note.message}</small>}</form>
+        <div className="split">
+          <div className="split__main stack-lg">
+            <SectionHeading label="Entries" title={`${scopedDraft.length} blocked output${scopedDraft.length === 1 ? "" : "s"}`} aside={changeCount ? <Pill tone="warn">{changeCount} unpublished change{changeCount === 1 ? "" : "s"}</Pill> : <Pill>No changes</Pill>} />
+            <form className="inline-add-form" onSubmit={form.handleSubmit(addEntry)}>
+              <div className="field"><label htmlFor="blacklist-outpoint">Outpoint</label><input id="blacklist-outpoint" className="input input--mono" aria-invalid={Boolean(form.formState.errors.outpoint)} aria-describedby={form.formState.errors.outpoint ? "blacklist-outpoint-error" : undefined} placeholder="txid:vout" spellCheck={false} {...form.register("outpoint")} /></div>
+              <div className="field"><label htmlFor="blacklist-note">Note <span className="field-qualifier">public in the registry</span></label><input id="blacklist-note" className="input" aria-invalid={Boolean(form.formState.errors.note)} aria-describedby={form.formState.errors.note ? "blacklist-note-error" : undefined} {...form.register("note")} /></div>
+              <button className="button primary" disabled={busy || !workspaceForCurrentPolicy} type="submit"><Plus size={16} aria-hidden="true" /> Add</button>
+              {form.formState.errors.outpoint && <small id="blacklist-outpoint-error" className="field-error form-wide">{form.formState.errors.outpoint.message}</small>}
+              {form.formState.errors.note && <small id="blacklist-note-error" className="field-error form-wide">{form.formState.errors.note.message}</small>}
+            </form>
             <BlacklistTable entries={scopedDraft} activeEntries={policy.data?.entries ?? []} disabled={busy || !workspaceForCurrentPolicy} onRemove={(entry) => setDraft((entries) => entries.filter((candidate) => candidate !== entry))} onUndoRemoval={(entry) => setDraft((entries) => [...entries, entry].sort((left, right) => left.txid.localeCompare(right.txid) || left.vout - right.vout))} />
-          </Panel>
-          <aside className="policy-sidebar"><Panel><SectionHeading label="Iterative capacity" title={`Depth ${depth} · ${2 ** depth} entries`} /><div className="diff-counts"><div><Plus size={15} /><span><strong>{changes.added}</strong> added</span></div><div><Minus size={15} /><span><strong>{changes.removed}</strong> removed</span></div></div><div className="root-preview"><small>Next policy digest</small><code>{preview.data ? shortHash(preview.data.policyRoot, 12, 10) : "Calculating…"}</code></div>{confirmDiscard ? <div className="inline-confirm" role="alert"><p>Discard all draft changes and the prepared successor snapshot?</p><div><button className="button secondary" type="button" onClick={() => setConfirmDiscard(false)}>Cancel</button><button className="button danger" type="button" onClick={() => void discardPolicyDraft()}>Confirm discard</button></div></div> : <button className="button secondary wide" disabled={!workspaceForCurrentPolicy || !(changes.added || changes.removed || scopedPending)} type="button" onClick={() => setConfirmDiscard(true)}>Discard draft changes</button>}</Panel><SafetyNote title="Two-phase activation">The exact immutable snapshot must be retrievable from the canonical default branch before the local signer authorizes governance.</SafetyNote></aside>
+            <HolderCoinPicker deployment={selected} drafted={new Set(scopedDraft.map((entry) => `${entry.txid}:${entry.vout}`))} onBlock={(outpoint) => {
+              const [txid, vout] = outpoint.split(":");
+              if (!workspaceForCurrentPolicy || scopedDraft.some((entry) => entry.txid === txid && entry.vout === Number(vout))) return;
+              setDraft((entries) => [...entries, blacklistEntrySchema.parse({ txid, vout: Number(vout) })].sort((left, right) => left.txid.localeCompare(right.txid) || left.vout - right.vout));
+            }} />
+          </div>
+          <aside className="split__aside sticky stack-lg">
+            <span className="label label--mark">Draft</span>
+            <dl className="dl">
+              <div><dt>Added</dt><dd>{changes.added}</dd></div>
+              <div><dt>Removed</dt><dd>{changes.removed}</dd></div>
+              <div><dt>Capacity</dt><dd>D{depth} · {2 ** depth} entries</dd></div>
+            </dl>
+            <div className="button-row">
+              <button className="button primary" disabled={busy || !workspaceForCurrentPolicy || !(changes.added || changes.removed) || !signerState.walletReady} aria-busy={applying} type="button" onClick={() => void applyUpdate()}>{applying ? (activationPhase === "confirming" ? "Confirming…" : "Applying…") : !signerState.walletReady ? "Sync wallet first" : "Apply update"} <ArrowRight size={15} aria-hidden="true" /></button>
+              {confirmDiscard ? null : <button className="button secondary" disabled={busy || !workspaceForCurrentPolicy || !(changes.added || changes.removed || scopedPending)} type="button" onClick={() => setConfirmDiscard(true)}>Discard</button>}
+            </div>
+            {confirmDiscard && <div className="notice" role="alert">Discard all draft changes?<div className="button-row notice__actions"><button className="button secondary button--sm" type="button" onClick={() => setConfirmDiscard(false)}>Cancel</button><button className="button danger button--sm" type="button" onClick={() => void discardPolicyDraft()}>Discard</button></div></div>}
+            <ol className="steps-list steps-list--compact">
+              {([
+                ["Publish the new policy file", applying && !activationPhase ? "active" : applying ? "done" : "todo"],
+                ["Sign the governance transaction", activationPhase === "validating" || activationPhase === "broadcasting" ? "active" : activationPhase === "confirming" ? "done" : "todo"],
+                ["Takes effect when it confirms", activationPhase === "confirming" ? "active" : "todo"],
+              ] as const).map(([label, state], index) => <li key={label} data-state={state}><span className="index-no">{state === "done" ? "✓" : String(index + 1).padStart(2, "0")}</span><span>{label}</span></li>)}
+            </ol>
+            <p className="hint">Apply moves the verifier output to the new list. Until it confirms the old list still applies, and transfers built on the old verifier output must be rebuilt.</p>
+          </aside>
         </div>
         {policyUpdateReceipt && <PolicyUpdateReceiptPanel receipt={policyUpdateReceipt} deployment={selected} active={Boolean(policy.data && policy.data.sequence >= policyUpdateReceipt.successorSequence)} onDismiss={() => void dismissPolicyReceipt()} />}
-        {!policyUpdateReceipt && <Panel className="publish-flow">
-          <SectionHeading label="Manual publication" title="Move this draft on chain" />
-          <div className="publish-steps">
-            <div><span>1</span><div><strong>Prepare snapshot</strong><small>D{depth}, exact canonical bytes; saves the pending successor locally</small></div><button className="button secondary" disabled={busy || !(changes.added || changes.removed)} type="button" onClick={downloadPolicySnapshot}><Download size={15} /> Prepare &amp; download JSON</button></div>
-            <div><span>2</span><div><strong>Add and merge the file</strong>{scopedPendingPath ? <RegistryPathRow label="successor policy" path={scopedPendingPath} onNotice={(notice) => setMessage(notice.message)} /> : <small>Download to calculate its exact path</small>}</div><div className="publish-step-actions"><button className="button secondary" disabled={!scopedPending} type="button" onClick={() => void copyPendingPolicySnapshot()}><ClipboardCopy size={15} /> Copy JSON</button><a className="button secondary" href={registryRepositoryUrlFor(deployment.data?.registryRepository)} target="_blank" rel="noreferrer"><GitPullRequest size={15} /> Open repository</a></div></div>
-            <div><span>3</span><div><strong>Verify and activate</strong><small>Checks exact merged bytes and the live anchor</small></div><button className="button issuer-primary" disabled={busy || !scopedPending} type="button" onClick={() => setReviewUpdate(true)}>Review update <ArrowRight size={15} /></button></div>
-          </div>
-          {reviewUpdate && scopedPending && <div className="review-stack" aria-label="Policy update review">
-            <div className="review-row"><span>Policy sequence</span><strong>{policy.data?.sequence ?? "–"} → {scopedPending.sequence}</strong></div>
-            <div className="review-row"><span>Blacklist</span><strong>{scopedPending.entryCount} exact outpoint{scopedPending.entryCount === 1 ? "" : "s"} · D{scopedPending.treeDepth}</strong></div>
-            <PolicyChangeReview label="Will be blacklisted" entries={pendingChanges.added} empty="No new outpoints" />
-            <PolicyChangeReview label="Will be removed" entries={pendingChanges.removed} empty="No removals" />
-            <div className="review-row"><span>Current anchor</span><strong>{anchor.data ? `${shortHash(anchor.data.live.txid)}:0` : "Resolving…"}</strong></div>
-            <div className="review-row"><span>Network fee</span><strong>{issuerNetworkFeeLabel}</strong></div>
-            <p className="irreversible-note">Activation broadcasts a policy-update transaction after the exact merged snapshot is verified.</p><div className="review-buttons"><button className="button secondary" disabled={busy} type="button" onClick={() => setReviewUpdate(false)}>Back</button><button className="button issuer-primary" aria-busy={busy} disabled={busy || !signerState.walletReady} type="button" onClick={() => void activate()}>{activationPhase === "validating" ? "Validating…" : activationPhase === "broadcasting" ? "Signing and broadcasting…" : activationPhase === "confirming" ? "Broadcast — waiting for confirmation…" : !signerState.walletReady ? "Synchronize wallet before signing" : "Sign and activate"} <ArrowRight size={15} /></button></div>
-          </div>}
-        </Panel>}
-        {message && <p className="inline-message" role="status" aria-live="polite">{message}</p>}
-        <TechnicalDetails label="Policy commitment details"><dl className="detail-grid"><div><dt>Policy profile</dt><dd>Blacklist non-membership only</dd></div><div><dt>Key</dt><dd>SHA256(consensus_txid || big_endian(vout))</dd></div><div><dt>Supported depths</dt><dd>4, 5, 6</dd></div><div><dt>PoC transaction limit</dt><dd>10 regulated inputs and outputs</dd></div></dl></TechnicalDetails>
-      </>}
+        {selected && <BlacklistHistory deployment={selected} />}
+        {message && <p className="notice" role="status" aria-live="polite">{message}</p>}
+        <TechnicalDetails label="Policy commitment details">
+          <DetailList rows={[
+            ["Policy", "Blacklist non-membership only"],
+            ["Entry key", "SHA256(consensus_txid ‖ big_endian(vout))"],
+            ["Depths", "4, 5, 6"],
+            ["Transfer limit", "10 regulated inputs and outputs"],
+            ["Policy root", policy.data ? <Hash key="r" value={policy.data.policyRoot} label="policy root" /> : "—"],
+            ["Next policy root", preview.data ? <Hash key="n" value={preview.data.policyRoot} label="next policy root" /> : "Calculating…"],
+            ["Live anchor", anchor.data ? <Hash key="a" value={`${anchor.data.live.txid}:0`} label="live anchor" /> : "—"],
+          ]} />
+        </TechnicalDetails>
+      </div>}
     </AppShell>
   );
-}
-
-export function AdminHolders() {
-  const deployment = useActiveDeployment();
-  const signer = useSyncExternalStore(subscribeSigner, signerSnapshot, signerSnapshot);
-  const { anchor, policy } = useLivePolicy(deployment.data);
-  const wallet = useDeploymentWalletSync(deployment.data, signer.connected ? signer.profileId : undefined);
-  const [draft, setDraft] = useState<BlacklistEntry[]>();
-  const [message, setMessage] = useState<string>();
-  const [messageTone, setMessageTone] = useState<"status" | "error">("status");
-  const draftRef = useRef<BlacklistEntry[] | undefined>(undefined);
-  const draftScopeRef = useRef<string | undefined>(undefined);
-  const draftUpdateQueue = useRef(Promise.resolve());
-  const selected = deployment.data;
-  const current = policy.data;
-  const draftName = current ? blacklistDraftName(current.policyRoot, signer.profileId) : undefined;
-
-  useEffect(() => {
-    if (!selected || !current || !draftName) {
-      draftRef.current = undefined;
-      draftScopeRef.current = undefined;
-      setDraft(undefined);
-      return;
-    }
-    const scope = `${selected.deploymentId}:${draftName}`;
-    let currentLoad = true;
-    void getDraft<BlacklistEntry[]>(selected.deploymentId, draftName)
-      .then((stored) => {
-        if (!currentLoad) return;
-        const loaded = stored ?? current.entries;
-        draftScopeRef.current = scope;
-        draftRef.current = loaded;
-        setDraft(loaded);
-      })
-      .catch((error) => {
-        if (!currentLoad) return;
-        setMessageTone("error");
-        setMessage(userFacingError(error));
-      });
-    return () => { currentLoad = false; };
-  }, [current, draftName, selected]);
-
-  async function updateOutputDraft(utxo: NonNullable<typeof wallet.data>["snapshot"]["utxos"][number], action: "add" | "remove") {
-    if (!selected || !current || !draftName) return;
-    const deploymentId = selected.deploymentId;
-    const activeEntries = current.entries;
-    const scope = `${deploymentId}:${draftName}`;
-    draftUpdateQueue.current = draftUpdateQueue.current.then(async () => {
-      if (draftScopeRef.current !== scope) return;
-      const currentDraft = draftRef.current;
-      if (!currentDraft) return;
-      const next = updateHolderBlacklistDraft({
-        activeDeploymentId: deploymentId,
-        rowDeploymentId: deploymentId,
-        draft: currentDraft,
-        active: activeEntries,
-        txid: utxo.txid,
-        vout: utxo.vout,
-        status: utxo.status,
-        action,
-      });
-      await putDraft(deploymentId, draftName, next);
-      if (draftScopeRef.current !== scope) return;
-      draftRef.current = next;
-      setDraft(next);
-      setMessageTone("status");
-      setMessage(action === "add" ? undefined : "Removed from the draft.");
-    }).catch((error: unknown) => {
-      setMessageTone("error");
-      setMessage(userFacingError(error));
-    });
-    await draftUpdateQueue.current;
-  }
-
-  const regulated = wallet.data?.snapshot.utxos.filter((utxo) => utxo.assetId === selected?.regulatedAsset) ?? [];
-  const active = new Set(current?.entries.map((entry) => `${entry.txid}:${entry.vout}`));
-  const drafted = new Set(draft?.map((entry) => `${entry.txid}:${entry.vout}`));
-  return (
-    <AppShell eyebrow="Issuer Console / Holder" title="Holder covenant monitor">
-        <Panel className="holder-output-panel">
-          <SectionHeading label="Selected regulated asset" title={selected ? `Known outputs for ${selected.asset.ticker}` : "Known outputs"} aside={selected ? <Pill tone="neutral">{regulated.length} output{regulated.length === 1 ? "" : "s"}</Pill> : undefined} />
-          <div className="future-capability" role="note">
-            <Info size={18} aria-hidden="true" />
-            <div><strong>One view for every covenant</strong><p>When Simplicity descriptors are supported, this view will present all relevant covenant information without requiring a separate connection or workflow. Today, it shows signer-observed regulated outputs and available blacklist draft actions.</p></div>
-          </div>
-          {!selected ? <p>Select a deployment to inspect its outputs.</p> : !signer.connected ? <p role="status">Connect the DAMP signer to load holder outputs observed by its wallet.</p> : anchor.error || policy.error || wallet.error ? <p role="alert">{userFacingError(anchor.error ?? policy.error ?? wallet.error)}</p> : anchor.isPending || policy.isPending || wallet.isPending || draft === undefined ? <p role="status">Loading holder outputs…</p> : regulated.length === 0 ? <p>No known regulated-asset outputs were found for this signer.</p> : (
-            <div className="blacklist-table holder-output-table-wrap"><table className="holder-output-table"><caption className="sr-only">Known outputs for {selected.asset.ticker}</caption><thead><tr><th scope="col">Output</th><th scope="col">State</th><th scope="col">Amount</th><th scope="col">Holder</th><th scope="col">Action</th></tr></thead><tbody>{regulated.map((utxo) => {
-              const outpoint = `${utxo.txid}:${utxo.vout}`;
-              const isActive = active.has(outpoint);
-              const isDrafted = drafted.has(outpoint);
-              const eligible = utxo.status === "confirmed" && !isActive;
-              const stateLabel = isActive ? "Blocked" : isDrafted ? "Draft block" : utxo.status === "confirmed" ? "Confirmed" : "Pending";
-              return <tr key={outpoint}><td data-label="Output"><code title={`Full outpoint: ${outpoint}`}>{shortHash(utxo.txid, 10, 8)}:{utxo.vout}</code></td><td data-label="State"><span title={isActive ? "Included in the active blacklist" : isDrafted ? "Added to the unpublished blacklist draft" : undefined}><Pill tone={isActive || isDrafted ? "warn" : utxo.status === "confirmed" ? "good" : "blue"}>{stateLabel}</Pill></span></td><td className="holder-output-amount" data-label="Amount">{formatUnits(BigInt(utxo.amount), selected.asset.precision)} <span>{selected.asset.ticker}</span></td><td data-label="Holder">{utxo.source === "holder" ? <span className="holder-identity"><strong>Local signer holder</strong><code title={`Full holder key: ${utxo.holderKey.ownerPublicKey}`}>{shortHash(utxo.holderKey.ownerPublicKey, 10, 8)}</code></span> : <span className="holder-unavailable">Identity unavailable</span>}</td><td data-label="Action">{isActive ? <span className="holder-action-state">Already blocked</span> : isDrafted ? <button className="button secondary holder-output-action" type="button" aria-label={`Undo draft block for ${outpoint}`} onClick={() => void updateOutputDraft(utxo, "remove")}>Undo draft</button> : <button className="button secondary holder-output-action" type="button" aria-label={eligible ? `Add ${outpoint} to blacklist draft` : `${outpoint} is not eligible for the blacklist draft`} title={eligible ? undefined : "Only confirmed, unspent outputs can be added to the blacklist draft."} disabled={!eligible} onClick={() => void updateOutputDraft(utxo, "add")}>{eligible ? "Add to draft" : "Not eligible"}</button>}</td></tr>;
-            })}</tbody></table></div>
-          )}
-          {draft && current && draft.some((entry) => !active.has(`${entry.txid}:${entry.vout}`)) ? <p className="inline-message" role="status">Added to draft only. <Link to="/admin/blacklist">Open Blacklist to review and publish.</Link></p> : null}
-          {message && <p className={messageTone === "error" ? "field-error" : "inline-message"} role={messageTone === "error" ? "alert" : "status"} aria-live={messageTone === "error" ? "assertive" : "polite"}>{message}</p>}
-        </Panel>
-    </AppShell>
-  );
-}
-
-export { AuditReport as AdminReport } from "./audit-report";
-
-function PolicyChangeReview({ label, entries, empty }: { label: string; entries: BlacklistEntry[]; empty: string }) {
-  return <div className="review-row policy-change-review"><span>{label}</span><div>{entries.length === 0 ? <small>{empty}</small> : entries.map((entry) => <code key={`${entry.txid}:${entry.vout}`}>{entry.txid}:{entry.vout}</code>)}</div></div>;
 }
 
 function PolicyUpdateReceiptPanel({ receipt, deployment, active, onDismiss }: { receipt: PolicyUpdateReceipt; deployment: Deployment; active: boolean; onDismiss: () => void }) {
   const explorer = transactionExplorerUrl(deployment.network, receipt.txid);
-  return <section className="policy-update-receipt" role="status" aria-live="polite">
-    <AlertTriangle size={22} />
-    <div>
-      <h2>{active ? "Blacklist policy active" : "Blacklist update broadcast"}</h2>
-      <p>{active ? "The added outpoints are blacklisted and their funds cannot be spent." : "The update is recorded. Added outpoints become unusable when the successor policy confirms."}</p>
-      <dl><div><dt>Added</dt><dd>{receipt.added.length}</dd></div><div><dt>Removed</dt><dd>{receipt.removed.length}</dd></div><div><dt>Transaction</dt><dd><code>{shortHash(receipt.txid, 12, 10)}</code></dd></div></dl>
-      <div className="policy-receipt-actions">{explorer ? <a className="button secondary" href={explorer} target="_blank" rel="noreferrer">View transaction <ExternalLink size={14} /></a> : null}<button className="button secondary" type="button" onClick={onDismiss}>Dismiss receipt</button></div>
-    </div>
+  return <section className="panel stack-md" role="status" aria-live="polite">
+    <div className="row row--between"><h2 className="h2">{active ? "Policy active" : "Policy update broadcast"}</h2><Pill tone={active ? "good" : "warn"}>{active ? "Confirmed" : "Pending"}</Pill></div>
+    <p className="hint">{active ? "The blocked outputs can no longer be spent." : "Blocked outputs become unspendable once the update confirms."}</p>
+    <dl className="dl"><div><dt>Blocked</dt><dd>{receipt.added.length}</dd></div><div><dt>Unblocked</dt><dd>{receipt.removed.length}</dd></div><div><dt>Transaction</dt><dd><Hash value={receipt.txid} label="transaction ID" /></dd></div></dl>
+    <div className="button-row">{explorer ? <a className="button secondary" href={explorer} target="_blank" rel="noreferrer">View transaction <ExternalLink size={14} aria-hidden="true" /></a> : null}<button className="button secondary" type="button" onClick={onDismiss}>Dismiss</button></div>
   </section>;
 }
 
@@ -625,65 +551,58 @@ type BootstrapConfiguration = SetupForm & { policyAsset: string };
 type BootstrapState = { deployment: Deployment; snapshot: PolicySnapshot };
 type BootstrapRegistryFiles = { manifestPath: string; snapshotPath: string };
 
-export function AdminSetup() {
+export function AdminSetup({ fresh = false }: { fresh?: boolean } = {}) {
   const queryClient = useQueryClient();
   const signer = useSyncExternalStore(subscribeSigner, signerSnapshot, signerSnapshot);
   const activeDeployment = useActiveDeployment();
-  const [mode, setMode] = useState<"choose" | "create" | "import">("choose");
+  const [mode, setMode] = useState<"choose" | "create" | "import">("create");
   const [configuration, setConfiguration] = useState<BootstrapConfiguration>();
   const [salt, setSalt] = useState<string>();
   const [bootstrapped, setBootstrapped] = useState<BootstrapState>();
   const [registryFiles, setRegistryFiles] = useState<BootstrapRegistryFiles>();
-  const [fundingAddresses, setFundingAddresses] = useState<DerivedWalletAddress[]>([]);
   const [importValue, setImportValue] = useState("");
   const [importedDeployment, setImportedDeployment] = useState<Deployment>();
   const [importError, setImportError] = useState<string>();
   const [message, setMessage] = useState<string>();
-  const [busyAction, setBusyAction] = useState<"prepare" | "issue" | "confirm" | "registry" | "verify" | "import" | "attach">();
+  const [busyAction, setBusyAction] = useState<"prepare" | "issue" | "confirm" | "registry" | "publish" | "verify" | "import" | "attach">();
   const [reviewIssuance, setReviewIssuance] = useState(false);
   const previousSetupSigner = useRef(signer.profileId);
   const importFieldRef = useRef<HTMLTextAreaElement>(null);
-  const form = useForm<SetupForm>({ resolver: zodResolver(setupSchema), defaultValues: setupFormDefaults(signer.network) });
+  const form = useForm<SetupForm>({ resolver: zodResolver(setupSchema), defaultValues: setupFormDefaults() });
   const pendingBootstrap = useQuery({
     queryKey: ["bootstrap-pending", activeDeployment.data?.deploymentId],
-    enabled: activeDeployment.data?.publication === "pending",
+    enabled: !fresh && activeDeployment.data?.publication === "pending",
     queryFn: () => getDraft<BootstrapState | null>(activeDeployment.data!.deploymentId, "bootstrap-state"),
   });
   const preparedRecovery = useQuery({
     queryKey: ["bootstrap-recovery", signer.profileId],
-    enabled: Boolean(signer.connected && signer.profileId && activeDeployment.isFetched && !activeDeployment.data),
+    enabled: Boolean(signer.connected && signer.profileId && activeDeployment.isFetched && (fresh || !activeDeployment.data)),
     queryFn: async () => {
       const raw = await getDraft<unknown>("setup", `recovery:${signer.profileId}`);
       if (!raw) return null;
       const saved = bootstrapRecoverySchema.parse(raw);
-      const addresses = await Promise.all([
-        deriveWalletAddress(0, 0, saved.network),
-        deriveWalletAddress(0, 1, saved.network),
-      ]);
-      if (!addresses.every((address, index) => address.confidentialAddress === saved.fundingAddresses[index])) {
-        throw new Error("The saved issuance recovery belongs to another signer.");
+      const address = await deriveWalletAddress(saved.network);
+      if (address.confidentialAddress !== saved.fundingAddresses[0]) {
+        throw new Error("The saved issuance belongs to another wallet.");
       }
       const { deploymentSalt, fundingAddresses: _fundingAddresses, protocol: _protocol, ...configuration } = saved;
-      return { configuration, deploymentSalt, addresses };
+      return { configuration, deploymentSalt };
     },
     staleTime: Number.POSITIVE_INFINITY,
   });
-  const fundingWallet = useBaseWalletSync({
-    profileId: signer.connected ? signer.profileId : undefined,
-    network: configuration?.network,
-    enabled: Boolean(configuration),
-  });
+  const fundingWallet = useWalletSync();
   const fundingSnapshot = fundingWallet.data?.snapshot;
   const confirmedFunding = configuration && fundingSnapshot ? selectSpendableUtxos(fundingSnapshot, configuration.policyAsset, "wallet") : [];
   const fundingPlan = issuanceFundingPlan({
     snapshot: fundingSnapshot,
-    assetId: configuration?.policyAsset ?? nativeFeeAssetId("liquid-testnet"),
+    assetId: configuration?.policyAsset ?? nativeFeeAssetId(configuredNetwork()),
+    requiredAmount: issuanceFundingMinimum,
   });
   const confirmedFundingBalance = fundingPlan.confirmedBalance;
   const pendingFunding = fundingPlan.pendingOutputs;
   const fundingReady = fundingPlan.ready;
   const faucetOutputCount = fundingPlan.faucetOutputs;
-  const unusedFundingAddresses = fundingSnapshot?.addresses.filter((address) => address.source === "wallet" && address.branch === 0 && !address.hasActivity).slice(0, faucetOutputCount) ?? fundingAddresses.slice(0, faucetOutputCount);
+  const fundingAddress = fundingSnapshot?.walletAddress.confidentialAddress;
   const fundingSyncError = fundingWallet.data?.syncError ?? (fundingWallet.error instanceof Error ? fundingWallet.error.message : undefined);
   const fundingPending = !fundingReady && fundingPlan.projectedReady;
   const showFundingActions = Boolean(fundingSnapshot && !fundingSyncError && !fundingWallet.isFetching && faucetOutputCount > 0);
@@ -696,7 +615,7 @@ export function AdminSetup() {
 
   async function refreshSplitFunding() {
     if (!configuration || !signer.profileId) return { confirmed: [], pending: 0 };
-    const snapshot = await synchronizeBaseWallet({ profileId: signer.profileId, network: configuration.network });
+    const snapshot = await synchronizeWallet({ profileId: signer.profileId, network: configuration.network });
     await queryClient.invalidateQueries({ queryKey: walletSyncQueryKeys.wallet(signer.profileId, configuration.network) });
     return {
       confirmed: selectSpendableUtxos(snapshot, configuration.policyAsset, "wallet"),
@@ -709,7 +628,6 @@ export function AdminSetup() {
     previousSetupSigner.current = signer.profileId;
     setConfiguration(undefined);
     setSalt(undefined);
-    setFundingAddresses([]);
     setReviewIssuance(false);
     setMessage(undefined);
   }, [form, signer.network, signer.profileId]);
@@ -731,14 +649,13 @@ export function AdminSetup() {
     if (!preparedRecovery.data || configuration || bootstrapped) return;
     setConfiguration(preparedRecovery.data.configuration);
     setSalt(preparedRecovery.data.deploymentSalt);
-    setFundingAddresses(preparedRecovery.data.addresses);
     form.reset(preparedRecovery.data.configuration);
     setMode("create");
-    setMessage("Restored the prepared issuance for this signer. Refresh funding, review, and broadcast when ready.");
+    setMessage("Restored the prepared issuance for this wallet. Check funding, review and broadcast when ready.");
   }, [bootstrapped, configuration, form, preparedRecovery.data]);
 
   useEffect(() => {
-    if (bootstrapped && message === "Restored the prepared issuance for this signer. Refresh funding, review, and broadcast when ready.") {
+    if (bootstrapped && message === "Restored the prepared issuance for this wallet. Check funding, review and broadcast when ready.") {
       setMessage(`Restored the pending ${networkLabel(bootstrapped.deployment.network)} issuance. Check confirmation, then finish canonical registry publication.`);
     }
   }, [bootstrapped, message]);
@@ -749,33 +666,29 @@ export function AdminSetup() {
 
   async function preview(value: SetupForm) {
     setBusyAction("prepare");
-    setMessage("Preparing deterministic issuance and funding addresses…");
+    setMessage("Preparing the issuance…");
     try {
       const activeSigner = signerSnapshot();
-      if (!activeSigner.connected || !activeSigner.fingerprint || !activeSigner.profileId) throw new Error("Connect the DAMP signer first.");
+      if (!activeSigner.connected || !activeSigner.fingerprint || !activeSigner.profileId) throw new Error("Open a wallet first.");
       const signerRevision = signerSessionRevision();
       const bytes = crypto.getRandomValues(new Uint8Array(32));
       const deploymentSalt = bytesToHex(bytes);
       const policyAsset = nativeFeeAssetId(value.network);
-      const addresses = await Promise.all([
-        deriveWalletAddress(0, 0, value.network),
-        deriveWalletAddress(0, 1, value.network),
-      ]);
+      const address = await deriveWalletAddress(value.network);
       if (signerSessionRevision() !== signerRevision || signerSnapshot().profileId !== activeSigner.profileId) {
-        throw new Error("The active signer profile changed while preparing issuance. Start again.");
+        throw new Error("The active wallet changed while preparing the issuance. Start again.");
       }
       const prepared = { ...value, policyAsset };
       setConfiguration(prepared);
       setSalt(deploymentSalt);
-      setFundingAddresses(addresses);
       setReviewIssuance(false);
       await putDraft("setup", `recovery:${activeSigner.profileId}`, {
         protocol: protocolId,
         deploymentSalt,
         ...prepared,
-        fundingAddresses: addresses.map(({ confidentialAddress }) => confidentialAddress),
+        fundingAddresses: [address.confidentialAddress],
       });
-      setMessage("Asset issuance prepared. Confirmed signer funding will be reused automatically; request only the missing outputs shown below.");
+      setMessage("Issuance prepared. It spends two WBTC coins from this wallet.");
     } catch (error) {
       setMessage(userFacingError(error));
     } finally {
@@ -795,12 +708,12 @@ export function AdminSetup() {
     try {
       if (!configuration || !salt) throw new Error("Prepare and save recovery data first.");
       const signerState = signerSnapshot();
-      if (!signerState.connected || !signerState.fingerprint || !signerState.profileId) throw new Error("Connect the DAMP signer first.");
-      const wallet = await synchronizeBaseWallet({ profileId: signerState.profileId, network: configuration.network });
+      if (!signerState.connected || !signerState.fingerprint || !signerState.profileId) throw new Error("Open a wallet first.");
+      const wallet = await synchronizeWallet({ profileId: signerState.profileId, network: configuration.network });
       const policyUtxos = selectSpendableUtxos(wallet, configuration.policyAsset, "wallet");
       const pending = wallet.utxos.filter((utxo) => utxo.source === "wallet" && utxo.assetId === configuration.policyAsset && utxo.status === "unconfirmed").length;
       if (policyUtxos.length < 2) {
-        throw new Error(`Asset issuance needs two distinct confirmed L-BTC outputs; found ${policyUtxos.length} confirmed and ${pending} pending.`);
+        throw new Error(`Issuance needs two confirmed ${nativeTicker()} coins; this wallet has ${policyUtxos.length} confirmed and ${pending} pending.`);
       }
       const result = await bootstrapDeployment({
         network: configuration.network,
@@ -827,7 +740,7 @@ export function AdminSetup() {
       if (initialOwner !== initialHolderAddress.ownerPublicKey) throw new Error("Signer returned a mismatched holder address owner.");
       const local = localDeploymentSchema.parse({ ...manifest, deploymentId, confirmations: 0, activeAnchor: manifest.genesisAnchor, issuerDerivationIndex: result.issuerDerivationIndex, issuerFingerprint: signerState.fingerprint, issuerProfileId: signerState.profileId, publication: "pending" });
       if (signerSnapshot().profileId !== signerState.profileId) {
-        throw new Error("The active signer profile changed before broadcast. Review the issuance again.");
+        throw new Error("The active wallet changed before broadcast. Review the issuance again.");
       }
       setMessage(`Artifacts validated. Broadcasting the reviewed ${networkLabel(configuration.network)} issuance…`);
       const broadcastTxid = await broadcastTransaction(configuration, result.transaction);
@@ -835,7 +748,7 @@ export function AdminSetup() {
       await queryClient.invalidateQueries({ queryKey: walletSyncQueryKeys.wallet(signerState.profileId, configuration.network) });
       await putDeployment(local);
       await setActiveDeploymentId(deploymentId);
-      await putPolicySnapshot(snapshot, await sha256Hex(snapshot.verifierScriptPubkey), local.registryRepository);
+      await putPolicySnapshot(snapshot, await sha256Hex(snapshot.verifierScriptPubkey));
       await putDraft(deploymentId, "bootstrap-state", { deployment: local, snapshot } satisfies BootstrapState);
       setBootstrapped({ deployment: local, snapshot });
       setRegistryFiles(undefined);
@@ -852,14 +765,34 @@ export function AdminSetup() {
     }
   }
 
+  // After the issuance, finish without clicks: poll for its confirmation, prepare the registry
+  // files, then publish them once. A failed publish leaves the button for a manual retry.
+  const autoPublish = useRef(true);
+  useEffect(() => {
+    if (!bootstrapped || bootstrapped.deployment.publication === "published" || busyAction || !signer.connected) return;
+    const confirmed = bootstrapped.deployment.confirmations > 0;
+    if (confirmed && registryFiles && !autoPublish.current) return;
+    const timer = window.setTimeout(() => {
+      if (!confirmed) void checkBootstrapConfirmation();
+      else if (!registryFiles) void prepareBootstrapRegistry();
+      else {
+        autoPublish.current = false;
+        void publishBootstrapRegistry();
+      }
+    }, confirmed && registryFiles ? 200 : 4000);
+    return () => window.clearTimeout(timer);
+    // The step functions read the latest state when the timer fires.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [bootstrapped, busyAction, registryFiles, signer.connected]);
+
   async function checkBootstrapConfirmation() {
     setBusyAction("confirm");
-    setMessage("Checking the issuance transaction for a Liquid block confirmation…");
+    setMessage("Checking the issuance transaction for a Wharfedale block confirmation…");
     try {
       if (!bootstrapped) throw new Error("Bootstrap a deployment first.");
       const anchor = await traverseLiveAnchor(bootstrapped.deployment, esploraUrlForDeployment(bootstrapped.deployment));
       if (anchor.live.confirmations < 1) {
-        setMessage("The issuance transaction is still unconfirmed. Wait for a Liquid block, then check again.");
+        setMessage("The issuance transaction is still unconfirmed. Wait for a Wharfedale block, then check again.");
         return;
       }
       const confirmedDeployment = localDeploymentSchema.parse({
@@ -900,7 +833,7 @@ export function AdminSetup() {
       setBootstrapped(confirmedBootstrap);
       setRegistryFiles({ manifestPath, snapshotPath });
       await queryClient.invalidateQueries({ queryKey: deploymentQueryKeys.active });
-      setMessage("Bootstrap confirmed. Download both files, add them at the exact paths shown, and merge them into the default branch.");
+      setMessage("Bootstrap confirmed. Download both files and place them in the registry directory at the exact paths shown.");
     } catch (error) {
       setMessage(userFacingError(error));
     } finally {
@@ -933,16 +866,18 @@ export function AdminSetup() {
 
   async function verifyBootstrapRegistry() {
     setBusyAction("verify");
-    setMessage("Verifying the merged manifest, policy snapshot, and live anchor…");
+    setMessage("Verifying the published manifest, policy snapshot, registry index and live anchor…");
     try {
       if (!bootstrapped || !registryFiles) throw new Error("Prepare the manual registry files first.");
       const manifest = publicManifest(bootstrapped.deployment);
-      const [anchor] = await Promise.all([
+      const [anchor, , , listed] = await Promise.all([
         traverseLiveAnchor(bootstrapped.deployment, esploraUrlForDeployment(bootstrapped.deployment)),
-        verifyCanonicalRegistryFile(registryFiles.manifestPath, manifest, fetch, bootstrapped.deployment.registryRepository),
-        verifyCanonicalRegistryFile(registryFiles.snapshotPath, bootstrapped.snapshot, fetch, bootstrapped.deployment.registryRepository),
+        verifyCanonicalRegistryFile(registryFiles.manifestPath, manifest),
+        verifyCanonicalRegistryFile(registryFiles.snapshotPath, bootstrapped.snapshot),
+        registryIndexLists(bootstrapped.deployment.deploymentId),
       ]);
       if (anchor.live.confirmations < 1) throw new Error("Bootstrap is not confirmed yet.");
+      if (!listed) throw new Error(`Add "${bootstrapped.deployment.deploymentId}" to deployments/index.json in the registry directory, then verify again.`);
       const published = localDeploymentSchema.parse({
         ...bootstrapped.deployment,
         activeAnchor: `${anchor.live.txid}:0`,
@@ -956,12 +891,29 @@ export function AdminSetup() {
         queryClient.invalidateQueries({ queryKey: deploymentQueryKeys.all }),
         queryClient.invalidateQueries({ queryKey: deploymentQueryKeys.active }),
       ]);
-      setMessage("The merged manifest and D4 snapshot match exactly. This deployment is ready for transfers and policy updates.");
+      setMessage("The published manifest and D4 snapshot match exactly. This deployment is ready for transfers and policy updates.");
     } catch (error) {
       setMessage(userFacingError(error));
     } finally {
       setBusyAction(undefined);
     }
+  }
+
+  /** Signs both registry files with the issuer key, sends them to the registry, then verifies. */
+  async function publishBootstrapRegistry() {
+    setBusyAction("publish");
+    setMessage("Signing the registry files with the issuer key and sending them to the registry…");
+    try {
+      if (!bootstrapped || !registryFiles) throw new Error("Prepare the registry files first.");
+      await publishWithIssuerKey(bootstrapped.deployment, registryFiles.manifestPath, publicManifest(bootstrapped.deployment));
+      await publishWithIssuerKey(bootstrapped.deployment, registryFiles.snapshotPath, bootstrapped.snapshot);
+    } catch (error) {
+      setMessage(userFacingError(error));
+      setBusyAction(undefined);
+      return;
+    }
+    setBusyAction(undefined);
+    await verifyBootstrapRegistry();
   }
 
   async function importDeployment() {
@@ -1007,78 +959,115 @@ export function AdminSetup() {
     }
   }
 
+  const needsIssuerAttachment = Boolean(activeDeployment.data && (activeDeployment.data.issuerProfileId !== signer.profileId || activeDeployment.data.issuerDerivationIndex === undefined));
+  const ticker = nativeTicker();
+  const setupSteps: Array<[string, boolean]> = [
+    ["Describe the asset", Boolean(configuration || bootstrapped)],
+    [`Fund: two ${ticker} coins`, Boolean(bootstrapped || fundingReady)],
+    ["Sign the issuance", Boolean(bootstrapped)],
+    ["Publish the registry files", bootstrapped?.deployment.publication === "published"],
+  ];
+  const currentStep = setupSteps.findIndex(([, done]) => !done);
+  const fundingBadge = fundingReady ? <Pill tone="good">Ready</Pill> : fundingPending ? <Pill tone="warn">Confirming</Pill> : fundingSyncError ? <Pill tone="danger">Sync error</Pill> : <Pill tone="warn">{fundingPlan.confirmedOutputs} of 2 coins</Pill>;
   return (
-    <AppShell eyebrow="Issuer console / Setup" title="Create or import a deployment">
-      <BackLink to="/admin/blacklist">Back to policy workspace</BackLink>
-      {mode === "choose" && <><div className="setup-choice-grid"><button className="choice-card" type="button" onClick={() => setMode("create")}><span className="choice-card-icon"><Rocket size={22} /></span><span className="choice-card-copy"><small>New deployment</small><strong>Create</strong><span>Issue the regulated asset, optional token, and one verifier unit with the local DAMP Signer SDK.</span></span><ArrowRight size={19} /></button><button className="choice-card" type="button" onClick={() => setMode("import")}><span className="choice-card-icon"><Upload size={22} /></span><span className="choice-card-copy"><small>Existing deployment</small><strong>Import</strong><span>Verify public deployment data from its trusted registry, then attach issuer control separately if needed.</span></span><ArrowRight size={19} /></button></div>{activeDeployment.data && (activeDeployment.data.issuerProfileId !== signer.profileId || activeDeployment.data.issuerDerivationIndex === undefined) ? <Panel className="issuer-attachment"><div><strong>Attach issuer control to the selected deployment</strong><small>If this debug signer created the deployment, prove control locally without importing the manifest again.</small></div><button className="button issuer-primary" disabled={Boolean(busyAction) || !signer.connected} type="button" onClick={() => void attachImportedIssuerControl()}>{busyAction === "attach" ? "Proving control…" : !signer.connected ? "Connect signer above to attach control" : "Attach issuer control"}</button></Panel> : null}{message && <p className="inline-message" role="status" aria-live="polite">{message}</p>}</>}
+    <AppShell section="Issuer — Create" title={bootstrapped ? bootstrapped.deployment.asset.name : "Create a regulated asset"} back={{ to: "/assets", label: "Your assets" }} lede={bootstrapped ? "Issued. Once the issuance confirms, the asset is published to the registry and holders can use it." : "Issue the asset and the verifier that enforces its blacklist. Holders can send it as soon as it is published."}>
+      {mode === "choose" && <div className="stack-lg">
+        <ol className="index">
+          <li><button className="index__row" type="button" onClick={() => setMode("create")}><span className="index-no">01</span><span><span className="index__title">Create a deployment</span><span className="index__text">Issue the asset, an optional reissuance token and the verifier from this wallet.</span></span><ArrowRight className="index__arrow" size={16} aria-hidden="true" /></button></li>
+          <li><button className="index__row" type="button" onClick={() => setMode("import")}><span className="index-no">02</span><span><span className="index__title">Import a deployment</span><span className="index__text">Verify public deployment data from the registry, then attach issuer control.</span></span><ArrowRight className="index__arrow" size={16} aria-hidden="true" /></button></li>
+        </ol>
+        {needsIssuerAttachment && <div className="notice"><strong>{activeDeployment.data!.asset.name}: issuer control not attached.</strong> If this wallet issued it, prove control locally.<div className="button-row notice__actions"><button className="button secondary button--sm" disabled={Boolean(busyAction) || !signer.connected} type="button" aria-busy={busyAction === "attach"} onClick={() => void attachImportedIssuerControl()}>{busyAction === "attach" ? "Proving control…" : !signer.connected ? "Open a wallet first" : "Attach issuer control"}</button></div></div>}
+        {message && <p className="notice" role="status" aria-live="polite">{message}</p>}
+      </div>}
       {mode === "create" && (
-        <div className="setup-layout">
-          <Panel className="setup-main">
-            <button className="setup-chooser-return text-button" type="button" onClick={() => setMode("choose")}><ArrowRight size={14} /> Back to setup choices</button>
+        <div className="split">
+          <div className="split__main stack-xl">
             <form className="form-stack" onSubmit={form.handleSubmit(preview)}>
-              <SectionHeading label="Bootstrap configuration" title="Issue an asset" />
-              <div className="form-grid-two">
-                <label>Asset name<input aria-invalid={Boolean(form.formState.errors.name)} aria-describedby={form.formState.errors.name ? "setup-name-error" : undefined} {...form.register("name")} />{form.formState.errors.name && <small id="setup-name-error" className="field-error">{form.formState.errors.name.message}</small>}</label>
-                <label>Ticker<input aria-invalid={Boolean(form.formState.errors.ticker)} aria-describedby={form.formState.errors.ticker ? "setup-ticker-error" : undefined} {...form.register("ticker")} />{form.formState.errors.ticker && <small id="setup-ticker-error" className="field-error">{form.formState.errors.ticker.message}</small>}</label>
-                <label><span className="field-label">Precision <span className="field-qualifier">0–8 decimals</span></span><input className="precision-input" aria-invalid={Boolean(form.formState.errors.precision)} aria-describedby={form.formState.errors.precision ? "setup-precision-error" : "setup-precision-help"} min={0} max={8} step={1} type="number" {...form.register("precision", { valueAsNumber: true })} />{form.formState.errors.precision ? <small id="setup-precision-error" className="field-error">{form.formState.errors.precision.message}</small> : <small id="setup-precision-help">Controls how asset amounts are displayed.</small>}</label>
-                <label><span className="field-label">Initial supply <span className="field-qualifier">Display units</span></span><input aria-invalid={Boolean(form.formState.errors.supply)} aria-describedby={form.formState.errors.supply ? "setup-supply-error" : "setup-supply-help"} inputMode="numeric" {...form.register("supply")} />{form.formState.errors.supply ? <small id="setup-supply-error" className="field-error">{form.formState.errors.supply.message}</small> : <small id="setup-supply-help">Converted to exact base units using the selected precision.</small>}</label>
+              <SectionHeading label="01" title="Asset" />
+              <div className="grid2">
+                <div className="field"><label htmlFor="setup-name">Asset name</label><input id="setup-name" className="input" aria-invalid={Boolean(form.formState.errors.name)} aria-describedby={form.formState.errors.name ? "setup-name-error" : undefined} {...form.register("name")} />{form.formState.errors.name && <small id="setup-name-error" className="field-error">{form.formState.errors.name.message}</small>}</div>
+                <div className="field"><label htmlFor="setup-ticker">Ticker</label><input id="setup-ticker" className="input" aria-invalid={Boolean(form.formState.errors.ticker)} aria-describedby={form.formState.errors.ticker ? "setup-ticker-error" : undefined} {...form.register("ticker")} />{form.formState.errors.ticker && <small id="setup-ticker-error" className="field-error">{form.formState.errors.ticker.message}</small>}</div>
+                <div className="field"><label htmlFor="setup-precision">Precision <span className="field-qualifier">0–8 decimals</span></label><input id="setup-precision" className="input" aria-invalid={Boolean(form.formState.errors.precision)} aria-describedby={form.formState.errors.precision ? "setup-precision-error" : undefined} min={0} max={8} step={1} type="number" {...form.register("precision", { valueAsNumber: true })} />{form.formState.errors.precision && <small id="setup-precision-error" className="field-error">{form.formState.errors.precision.message}</small>}</div>
+                <div className="field"><label htmlFor="setup-supply">Initial supply <span className="field-qualifier">display units</span></label><input id="setup-supply" className="input" aria-invalid={Boolean(form.formState.errors.supply)} aria-describedby={form.formState.errors.supply ? "setup-supply-error" : undefined} inputMode="numeric" {...form.register("supply")} />{form.formState.errors.supply && <small id="setup-supply-error" className="field-error">{form.formState.errors.supply.message}</small>}</div>
               </div>
-              <label>Network<select aria-invalid={Boolean(form.formState.errors.network)} aria-describedby={form.formState.errors.network ? "setup-network-error" : undefined} {...form.register("network")}><option value="liquid-testnet">Liquid testnet</option><option value="elements-regtest">Elements regtest</option></select>{form.formState.errors.network && <small id="setup-network-error" className="field-error">{form.formState.errors.network.message}</small>}</label>
-              <fieldset>
-                <legend>Supply model</legend>
-                <label className="radio-card"><input type="radio" value="fixed" {...form.register("supplyMode")} /><span><strong>Fixed</strong><small>Destroy the regulated-asset reissuance token.</small></span></label>
-                <label className="radio-card"><input type="radio" value="issuer-managed" {...form.register("supplyMode")} /><span><strong>Issuer managed</strong><small>The signer wallet retains the confidential reissuance token.</small></span></label>
+              <fieldset className="choice-group">
+                <legend className="field__label">Supply</legend>
+                <label className="radio-card"><input type="radio" value="fixed" {...form.register("supplyMode")} /><span><strong>Fixed</strong><small>The reissuance token is destroyed.</small></span></label>
+                <label className="radio-card"><input type="radio" value="issuer-managed" {...form.register("supplyMode")} /><span><strong>Issuer managed</strong><small>This wallet keeps the reissuance token.</small></span></label>
               </fieldset>
-              <button className="button issuer-primary wide" disabled={Boolean(busyAction) || Boolean(bootstrapped)} type="submit">{bootstrapped ? "Asset issuance complete" : busyAction === "prepare" ? "Preparing…" : "Prepare asset issuance"}</button>
+              <button className="button primary" disabled={Boolean(busyAction) || Boolean(bootstrapped)} type="submit" aria-busy={busyAction === "prepare"}>{bootstrapped ? "Issuance complete" : configuration ? "Prepare again" : "Prepare issuance"}</button>
             </form>
-            {configuration && salt && (
-              <div className="setup-step">
-                <TechnicalDetails label="Advanced: prepared issuance configuration"><pre>{canonicalRegistryContent({ deploymentSalt: salt, ...configuration, fundingAddresses: fundingAddresses.map(({ confidentialAddress }) => confidentialAddress) })}</pre></TechnicalDetails>
-                <p>The signer will derive the new regulated-asset ID from the issuance transaction. L-BTC is selected automatically as the network fee asset.</p>
-                <div className="funding-status">
-                  <span><Fuel size={15} /> {fundingReady ? `Ready: ${confirmedFunding.length} confirmed outputs provide ${formatUnits(confirmedFundingBalance, 8)} L-BTC.` : fundingPending ? `${pendingFunding} funding output${pendingFunding === 1 ? " is" : "s are"} awaiting confirmation.` : fundingSyncError ? "Wallet sync failed; faucet actions are paused." : fundingWallet.isFetching ? "Scanning all derived wallet addresses…" : signer.connected ? `${confirmedFunding.length} of 2 confirmed outputs · ${formatUnits(confirmedFundingBalance, 8)} L-BTC available.` : "Connect the signer to restore its funding state."}</span>
-                  <button className="icon-button" disabled={!signer.connected || fundingWallet.isFetching} type="button" aria-label="Refresh issuance funding" onClick={() => void fundingWallet.refetch()}><RefreshCw size={15} /></button>
+            {configuration && salt && !bootstrapped && (
+              <section className="stack-lg" aria-label="Funding and issuance">
+                <SectionHeading label="02" title="Fund and sign" aside={fundingBadge} />
+                <div className="row row--between">
+                  <span className="hint">{fundingReady ? `${confirmedFunding.length} confirmed coins, ${formatUnits(confirmedFundingBalance, 8)} ${ticker}.` : fundingPending ? `${pendingFunding} coin${pendingFunding === 1 ? " is" : "s are"} confirming.` : fundingSyncError ? "The wallet failed to synchronize." : !signer.connected ? "Open a wallet to see its funding." : `Issuance spends two ${ticker} coins; this wallet has ${fundingPlan.confirmedOutputs} confirmed (${formatUnits(confirmedFundingBalance, 8)} ${ticker}).`}</span>
+                  <button className="icon-button" disabled={!signer.connected || fundingWallet.isFetching} type="button" aria-label="Refresh funding" onClick={() => void fundingWallet.refetch()}><RefreshCw size={15} aria-hidden="true" /></button>
                 </div>
-                {configuration && signer.profileId && <FundingSplitDialog network={configuration.network} policyAsset={configuration.policyAsset} profileId={signer.profileId} candidate={splitCandidate} candidateAmount={fundingPlan.splitCandidate?.amount} destinations={fundingAddresses} snapshotStatuses={(fundingSnapshot?.utxos ?? []).map(({ txid, vout, status }) => ({ txid, vout, status }))} disabled={Boolean(busyAction) || !signer.walletReady || Boolean(fundingSyncError)} refreshFunding={refreshSplitFunding} onNotice={setMessage} />}
-                {splitTooSmall && <p className="funding-split-too-small" role="status"><strong>One output is present, but it is too small to split safely.</strong> A useful split needs at least 0.00005 L-BTC. Request one more faucet output instead.</p>}
-                {showFundingActions && <div className="funding-list">
-                  {unusedFundingAddresses.map((address, index) => (
-                    <div key={address.confidentialAddress}>
-                      <span><Fuel size={15} /> Needed funding output {index + 1}</span>
-                      <CopyableAddress address={address.confidentialAddress} resetKey={`${signer.profileId}:${configuration.network}:issuance:${index}:${address.confidentialAddress}`} accessibleLabel={`Copy issuance funding address ${index + 1}`} display={address.confidentialAddress} onNotice={(notice) => setMessage(notice.message)} />
-                      {configuration.network === "liquid-testnet" ? <a className="button secondary" href={liquidTestnetFaucetUrl(address.confidentialAddress)} target="_blank" rel="noreferrer">Request testnet L-BTC <ExternalLink size={14} /></a> : <small>Fund this address from the local Elements node.</small>}
-                    </div>
-                  ))}
+                {signer.profileId && fundingAddress && <FundingSplitDialog network={configuration.network} policyAsset={configuration.policyAsset} profileId={signer.profileId} candidate={splitCandidate} candidateAmount={fundingPlan.splitCandidate?.amount} destination={fundingAddress} snapshotStatuses={(fundingSnapshot?.utxos ?? []).map(({ txid, vout, status }) => ({ txid, vout, status }))} disabled={Boolean(busyAction) || !signer.walletReady || Boolean(fundingSyncError)} refreshFunding={refreshSplitFunding} onNotice={setMessage} />}
+                {splitTooSmall && <p className="notice" role="status">Your one coin is too small to split (it needs {formatUnits(5_000n, 8)} {ticker}). {faucetAvailable() ? "Request one more from the faucet." : `Send one more ${ticker} coin to your wallet address.`}</p>}
+                {showFundingActions && fundingAddress && <div className="funding-need">
+                  <span className="label">{faucetOutputCount === 1 ? "One more coin needed" : `${faucetOutputCount} more coins needed`}</span>
+                  <Hash value={fundingAddress} label={`${ticker} address`} start={14} end={10} />
+                  {faucetAvailable() ? <FaucetButton address={fundingAddress} onResult={(result) => { setMessage(result.message); if (result.ok) void fundingWallet.refetch(); }} /> : <span className="hint">Send {formatUnits(issuanceFundingMinimum, 8)} {ticker} or more to this address{faucetOutputCount > 1 ? ", in separate payments" : ""}.</span>}
                 </div>}
                 {fundingSyncError && <p className="field-error">{fundingSyncError}</p>}
-                <div className="review-buttons">
-                  <button className="button secondary" disabled={Boolean(busyAction)} type="button" onClick={downloadRecovery}><Download size={16} /> Save recovery</button>
-                  <button className="button issuer-primary" disabled={Boolean(busyAction) || Boolean(bootstrapped) || !signer.connected || !signer.walletReady || !fundingReady} type="button" onClick={() => { setReviewIssuance(true); setMessage(`Review the ${networkLabel(configuration.network)} issuance, fee, and destinations before signing.`); }}>Review issuance <ArrowRight size={16} /></button>
+                <div className="button-row">
+                  <button className="button secondary" disabled={Boolean(busyAction)} type="button" onClick={downloadRecovery}><Download size={16} aria-hidden="true" /> Save recovery file</button>
+                  <button className="button primary" disabled={Boolean(busyAction) || !signer.connected || !signer.walletReady || !fundingReady} type="button" onClick={() => setReviewIssuance(true)}>Review issuance <ArrowRight size={16} aria-hidden="true" /></button>
                 </div>
-                {reviewIssuance && <div className="review-stack issuance-review" aria-label="Issuance review">
-                  <div className="review-row"><span>Network</span><strong>{configuration.network === "liquid-testnet" ? "Liquid testnet" : "Elements regtest"}</strong></div>
-                  <div className="review-row"><span>Funding</span><strong>{fundingPlan.confirmedOutputs} confirmed outputs · {formatUnits(fundingPlan.confirmedBalance, 8)} L-BTC</strong></div>
-                  <div className="review-row"><span>Network fee</span><strong>{issuerNetworkFeeLabel}</strong></div>
-                  <div className="review-row"><span>Issued supply</span><strong>{configuration.supply} {configuration.ticker} display units · {displaySupplyToBaseUnits(configuration.supply, configuration.precision).toString()} base units</strong></div>
-                  <div className="review-row"><span>Destinations</span><strong>Signer holder covenant{configuration.supplyMode === "issuer-managed" ? " + signer reissuance token" : ""}</strong></div>
-                  <div className="review-buttons"><button className="button secondary" disabled={Boolean(busyAction)} type="button" onClick={() => setReviewIssuance(false)}>Back</button><button className="button issuer-primary" disabled={Boolean(busyAction) || Boolean(bootstrapped) || !signer.walletReady || !fundingReady} type="button" onClick={bootstrap}>{bootstrapped ? "Already broadcast" : busyAction === "issue" ? "Validating and signing…" : !signer.walletReady ? "Sync wallet before signing" : "Sign and broadcast"}</button></div>
+                {reviewIssuance && <div className="panel stack-md" aria-label="Issuance review">
+                  <dl className="dl dl--review">
+                    <div><dt>Asset</dt><dd>{configuration.name} · {configuration.ticker}</dd></div>
+                    <div><dt>Issued supply</dt><dd>{configuration.supply} {configuration.ticker} · {displaySupplyToBaseUnits(configuration.supply, configuration.precision).toString()} base units</dd></div>
+                    <div><dt>Goes to</dt><dd>Your holder address{configuration.supplyMode === "issuer-managed" ? " + reissuance token to this wallet" : ""}</dd></div>
+                    <div><dt>Funding</dt><dd>{fundingPlan.confirmedOutputs} coins · {formatUnits(fundingPlan.confirmedBalance, 8)} {ticker}</dd></div>
+                    <div><dt>Network fee</dt><dd>{issuerNetworkFeeLabel()}</dd></div>
+                    <div><dt>Network</dt><dd>{networkLabel(configuration.network)}</dd></div>
+                  </dl>
+                  <div className="button-row"><button className="button secondary" disabled={Boolean(busyAction)} type="button" onClick={() => setReviewIssuance(false)}>Back</button><button className="button primary" disabled={Boolean(busyAction) || Boolean(bootstrapped) || !signer.walletReady || !fundingReady} aria-busy={busyAction === "issue"} type="button" onClick={bootstrap}>{busyAction === "issue" ? "Validating and signing…" : !signer.walletReady ? "Sync wallet before signing" : "Sign and broadcast"}</button></div>
                 </div>}
-              </div>
+                <TechnicalDetails label="Prepared configuration"><pre className="pre">{canonicalRegistryContent({ deploymentSalt: salt, ...configuration, fundingAddresses: fundingAddress ? [fundingAddress] : [] })}</pre></TechnicalDetails>
+              </section>
             )}
-            {bootstrapped && <BootstrapRegistryState network={bootstrapped.deployment.network} txid={bootstrapped.deployment.genesisAnchor.split(":")[0]} assetId={bootstrapped.deployment.regulatedAsset} confirmations={bootstrapped.deployment.confirmations} publication={bootstrapped.deployment.publication} filesReady={Boolean(registryFiles)} busyAction={busyAction === "confirm" || busyAction === "registry" ? busyAction : undefined} onCheckConfirmation={() => void checkBootstrapConfirmation()} onPrepareRegistry={() => void prepareBootstrapRegistry()} />}
-            {bootstrapped && registryFiles && (
-              <div className="registry-files">
-                <div><span>Deployment manifest</span><RegistryPathRow label="Deployment manifest" path={registryFiles.manifestPath} onNotice={(notice) => setMessage(notice.message)} /><div className="registry-file-actions"><button className="button secondary" type="button" onClick={() => void copyBootstrapRegistryFile("manifest")}><ClipboardCopy size={15} /> Copy JSON</button><button className="button secondary" type="button" onClick={downloadBootstrapManifest}><Download size={15} /> Download</button></div></div>
-                <div><span>Initial D4 policy</span><RegistryPathRow label="Initial D4 policy" path={registryFiles.snapshotPath} onNotice={(notice) => setMessage(notice.message)} /><div className="registry-file-actions"><button className="button secondary" type="button" onClick={() => void copyBootstrapRegistryFile("snapshot")}><ClipboardCopy size={15} /> Copy JSON</button><button className="button secondary" type="button" onClick={downloadBootstrapSnapshot}><Download size={15} /> Download</button></div></div>
-                <div className="registry-actions"><a className="button secondary" href={registryRepositoryUrlFor(bootstrapped.deployment.registryRepository)} target="_blank" rel="noreferrer"><GitPullRequest size={15} /> Open repository</a><button className="button issuer-primary" disabled={Boolean(busyAction)} type="button" onClick={verifyBootstrapRegistry}><ShieldCheck size={15} /> {busyAction === "verify" ? "Verifying and completing…" : "Verify and complete publication"}</button></div>
-              </div>
-            )}
-            {message && <p className="inline-message" role="status">{message}</p>}
-          </Panel>
-          <aside className="setup-aside"><SafetyNote title="Small first tree">Every deployment starts with the D4 verifier. Governance upgrades to D5 or D6 only when the blacklist grows.</SafetyNote></aside>
+            {bootstrapped && <section className="stack-lg" aria-label="Registry publication">
+              <SectionHeading label="03" title="Publish the registry files" aside={<Pill tone={bootstrapped.deployment.publication === "published" ? "good" : "warn"}>{publicationLabel(bootstrapped.deployment.publication)}</Pill>} />
+              <BootstrapRegistryState network={bootstrapped.deployment.network} txid={bootstrapped.deployment.genesisAnchor.split(":")[0]} assetId={bootstrapped.deployment.regulatedAsset} confirmations={bootstrapped.deployment.confirmations} publication={bootstrapped.deployment.publication} filesReady={Boolean(registryFiles)} busyAction={busyAction === "confirm" || busyAction === "registry" ? busyAction : undefined} onCheckConfirmation={() => void checkBootstrapConfirmation()} onPrepareRegistry={() => void prepareBootstrapRegistry()} />
+              {registryFiles && bootstrapped.deployment.publication !== "published" && <div className="stack-lg">
+                <p className="hint">The registry service checks the issuer's signature and the chain, then stores the deployment manifest and its first policy, where wallets read them.</p>
+                <div className="button-row"><button className="button primary" disabled={Boolean(busyAction)} aria-busy={busyAction === "publish" || busyAction === "verify"} type="button" onClick={() => void publishBootstrapRegistry()}><ShieldCheck size={15} aria-hidden="true" /> {busyAction === "publish" ? "Publishing…" : busyAction === "verify" ? "Verifying…" : "Publish to the registry"}</button></div>
+                <TechnicalDetails label="Publish by hand">
+                  <div className="stack-lg">
+                    <div className="registry-file"><span className="label">Deployment manifest</span><RegistryPathRow label="Deployment manifest" path={registryFiles.manifestPath} onNotice={(notice) => setMessage(notice.message)} actions={<><button className="button secondary button--sm" type="button" onClick={() => void copyBootstrapRegistryFile("manifest")}><ClipboardCopy size={14} aria-hidden="true" /> Copy JSON</button><button className="button secondary button--sm" type="button" onClick={downloadBootstrapManifest}><Download size={14} aria-hidden="true" /> Download</button></>} /></div>
+                    <div className="registry-file"><span className="label">Initial policy (D4)</span><RegistryPathRow label="Initial D4 policy" path={registryFiles.snapshotPath} onNotice={(notice) => setMessage(notice.message)} actions={<><button className="button secondary button--sm" type="button" onClick={() => void copyBootstrapRegistryFile("snapshot")}><ClipboardCopy size={14} aria-hidden="true" /> Copy JSON</button><button className="button secondary button--sm" type="button" onClick={downloadBootstrapSnapshot}><Download size={14} aria-hidden="true" /> Download</button></>} /></div>
+                    <RegistryPublishNote deployment />
+                    <div className="button-row"><button className="button secondary" disabled={Boolean(busyAction)} aria-busy={busyAction === "verify"} type="button" onClick={verifyBootstrapRegistry}><ShieldCheck size={15} aria-hidden="true" /> {busyAction === "verify" ? "Verifying…" : "Verify and complete publication"}</button></div>
+                  </div>
+                </TechnicalDetails>
+              </div>}
+            </section>}
+            {bootstrapped?.deployment.publication === "published" && <div className="notice notice--ok" role="status"><strong>{bootstrapped.deployment.asset.name} is live.</strong> Published to the registry; holders can add and send it. <Link className="text-link" to="/asset/$deploymentId" params={{ deploymentId: bootstrapped.deployment.deploymentId }}>Open the asset</Link></div>}
+            {message && bootstrapped?.deployment.publication !== "published" && <p className="notice" role="status">{message}</p>}
+          </div>
+          <aside className="split__aside sticky stack-lg">
+            <span className="label label--mark">Steps</span>
+            <ol className="steps-list steps-list--compact">{setupSteps.map(([label, done], index) => <li key={label} data-state={done ? "done" : index === currentStep ? "active" : "todo"}><span className="index-no">{done ? "✓" : String(index + 1).padStart(2, "0")}</span><span>{label}</span></li>)}</ol>
+            <p className="hint">Every deployment starts with a depth-4 verifier; governance grows it when the blacklist fills.</p>
+          </aside>
         </div>
       )}
-      {mode === "import" && <div className="setup-layout"><Panel className="setup-main"><button className="setup-chooser-return text-button" type="button" onClick={() => setMode("choose")}><ArrowRight size={14} /> Back to setup choices</button><SectionHeading label="Public deployment import" title="Manifest JSON or HTTPS URL" /><details className="report-requirements"><summary>Regtest public provider</summary><RegtestProviderSettings /></details><div className="form-stack"><label>Public source<textarea ref={importFieldRef} aria-invalid={Boolean(importError)} aria-describedby={importError ? "setup-import-error" : "setup-import-help"} rows={12} value={importValue} onChange={(event) => { setImportValue(event.target.value); setImportError(undefined); }} />{importError ? <small id="setup-import-error" className="field-error">{importError}</small> : <small id="setup-import-help">Paste the issuer's public manifest JSON or URL to enable import. It must match the canonical registry default branch.</small>}</label><button className="button issuer-primary wide" disabled={Boolean(busyAction) || !importValue.trim()} type="button" onClick={importDeployment}><ShieldCheck size={16} /> {busyAction === "import" ? "Verifying canonical data…" : "Import public deployment"}</button>{importedDeployment && <div className="issuer-attachment"><div><strong>Public import complete</strong><small>{importedDeployment.issuerProfileId === signer.profileId && importedDeployment.issuerDerivationIndex !== undefined ? "Issuer control is attached to the active signer profile." : "No issuer authority is attached to the active signer profile."}</small></div>{(importedDeployment.issuerProfileId !== signer.profileId || importedDeployment.issuerDerivationIndex === undefined) && <button className="button secondary" disabled={Boolean(busyAction) || !signer.connected} type="button" onClick={() => void attachImportedIssuerControl()}>{busyAction === "attach" ? "Proving control…" : !signer.connected ? "Connect signer above to attach control" : "Attach issuer control"}</button>}</div>}</div>{message && <p className="inline-message" role="status" aria-live="polite">{message}</p>}</Panel><aside className="setup-aside"><SafetyNote title="Role-neutral import">Holder use needs only canonical public data. Governance and reissuance stay locked until the connected signer separately proves the issuer key.</SafetyNote></aside></div>}
+      {mode === "import" && <div className="split">
+        <div className="split__main stack-lg">
+          <div className="field"><label htmlFor="setup-import-source">Manifest JSON, deployment ID or URL</label><textarea id="setup-import-source" className="textarea" ref={importFieldRef} aria-invalid={Boolean(importError)} aria-describedby={importError ? "setup-import-error" : "setup-import-help"} rows={10} value={importValue} onChange={(event) => { setImportValue(event.target.value); setImportError(undefined); }} />{importError ? <small id="setup-import-error" className="field-error">{importError}</small> : <small id="setup-import-help" className="hint">It must match the registry's published bytes.</small>}</div>
+          <div className="button-row"><button className="button primary" disabled={Boolean(busyAction) || !importValue.trim()} aria-busy={busyAction === "import"} type="button" onClick={importDeployment}><ShieldCheck size={16} aria-hidden="true" /> {busyAction === "import" ? "Verifying…" : "Import deployment"}</button></div>
+          {importedDeployment && <div className="notice notice--ok"><strong>Imported.</strong> {importedDeployment.issuerProfileId === signer.profileId && importedDeployment.issuerDerivationIndex !== undefined ? "Issuer control is attached to this wallet." : "No issuer control is attached to this wallet."}{(importedDeployment.issuerProfileId !== signer.profileId || importedDeployment.issuerDerivationIndex === undefined) && <div className="button-row notice__actions"><button className="button secondary button--sm" disabled={Boolean(busyAction) || !signer.connected} aria-busy={busyAction === "attach"} type="button" onClick={() => void attachImportedIssuerControl()}>{busyAction === "attach" ? "Proving control…" : !signer.connected ? "Open a wallet first" : "Attach issuer control"}</button></div>}</div>}
+          {message && <p className="notice" role="status" aria-live="polite">{message}</p>}
+        </div>
+        <aside className="split__aside sticky stack-lg">
+          <span className="label label--mark">Role-neutral</span>
+          <p className="hint">Holding needs only public data. Policy updates and reissuance stay locked until this wallet proves the issuer key.</p>
+        </aside>
+      </div>}
     </AppShell>
   );
 }
@@ -1130,18 +1119,18 @@ export function AdminReissue() {
       const esplora = esploraUrlForDeployment(selected);
       await requireFreshAnchor(selected, anchor.data.live, esplora);
       const signer = signerSnapshot();
-      if (!signer.connected || !signer.profileId) throw new Error("Connect the DAMP signer first.");
+      if (!signer.connected || !signer.profileId) throw new Error("Open the issuer's wallet first.");
       if (selected.issuerDerivationIndex === undefined || selected.issuerProfileId !== signer.profileId) {
-        throw new Error("Attach issuer control for the active signer profile before reissuing.");
+        throw new Error("This wallet is not attached as the issuer. Attach issuer control in Setup first.");
       }
       const [wallet, verifierUtxo, recipient] = await Promise.all([
-        synchronizeDeploymentWallet(selected, signer.profileId),
+        synchronizeWallet({ profileId: signer.profileId, network: selected.network }),
         liveAnchorUtxo(selected, anchor.data.live.txid),
         ensureSignerHolderAddress(selected, signer.profileId),
       ]);
       const fees = selectSpendableUtxos(wallet, selected.policyAsset, "wallet");
       const tokenUtxo = selectSpendableUtxos(wallet, selected.reissuanceToken!, "wallet")[0];
-      if (!tokenUtxo) throw new Error("The signer wallet has no confirmed reissuance token.");
+      if (!tokenUtxo) throw new Error("This wallet has no confirmed reissuance token.");
       await requireFreshAnchor(selected, anchor.data.live, esplora);
       const result = await reissue({
         deployment: publicManifest(selected),
@@ -1155,7 +1144,7 @@ export function AdminReissue() {
         issuerDerivationIndex: selected.issuerDerivationIndex,
       });
       if (signerSnapshot().profileId !== signer.profileId) {
-        throw new Error("The active signer profile changed before broadcast. Review the reissuance again.");
+        throw new Error("The active wallet changed before broadcast. Review the reissuance again.");
       }
       if (activeDeploymentId.current !== selected.deploymentId) {
         throw new Error("The active deployment changed before broadcast. Review the reissuance again.");
@@ -1183,10 +1172,13 @@ export function AdminReissue() {
         queryClient.invalidateQueries({ queryKey: walletSyncQueryKeys.wallet(signer.profileId, selected.network) }),
         queryClient.invalidateQueries({ queryKey: ["anchor", selected.deploymentId] }),
         queryClient.invalidateQueries({ queryKey: ["policy", selected.deploymentId] }),
+        queryClient.invalidateQueries({ queryKey: ["issuances", selected.deploymentId] }),
+        queryClient.invalidateQueries({ queryKey: ["asset-issued", selected.regulatedAsset] }),
+        queryClient.invalidateQueries({ queryKey: ["policy-timeline", selected.deploymentId] }),
         queryClient.invalidateQueries({ queryKey: deploymentQueryKeys.all }),
         queryClient.invalidateQueries({ queryKey: deploymentQueryKeys.active }),
       ]);
-      setMessage(`Reissuance broadcast. Wallet and anchor synchronization have been requested.${receiptWarning ?? ""}`);
+      setMessage(`Reissuance broadcast. The wallet updates within a few seconds.${receiptWarning ?? ""}`);
     } catch (error) {
       setMessage(userFacingError(error));
     } finally {
@@ -1198,7 +1190,7 @@ export function AdminReissue() {
 
   async function startNewReissuance() {
     const selected = requireDeployment(deployment.data);
-    if (!signerState.profileId) throw new Error("Connect the signer profile that created this receipt.");
+    if (!signerState.profileId) throw new Error("Open the wallet that made this reissuance.");
     await dismissOperationReceipt(selected.deploymentId, "reissuance", signerState.profileId);
     queryClient.setQueryData(receiptKey, null);
     setReview(undefined);
@@ -1206,10 +1198,40 @@ export function AdminReissue() {
     form.reset({ amount: "" });
   }
 
+  const selected = deployment.data;
   return (
-    <AppShell eyebrow="Issuer console / Reissue" title="Mint governed supply">
-      <BackLink to="/admin/blacklist">Back to policy workspace</BackLink>
-      <div className="setup-layout"><Panel className="setup-main"><SectionHeading label="Managed supply" title={receipt ? "Reissuance receipt" : review ? "Review the mint" : "Define the reissuance"} aside={<Pill tone="warn">Issuer governed</Pill>} />{!deployment.data ? <p>No deployment is selected. Create or import one in Setup before reissuing.</p> : deployment.data.publication !== "published" ? <div className="generate-record"><ShieldCheck size={26} /><p>The deployment is confirmed, but reissuance remains locked until canonical registry publication is verified.</p><Link className="button issuer-primary" to="/admin/setup">Finish registry publication</Link></div> : deployment.data.supplyMode !== "issuer-managed" ? <p>This deployment has fixed supply; reissuance is disabled.</p> : receipt ? <OperationReceiptPanel receipt={receipt} network={deployment.data.network} amountLabel={`${receipt.amount} ${receipt.ticker} base units`} resetLabel="Start a new reissuance" tone="issuer" onReset={() => void startNewReissuance()} /> : !review ? <form className="form-stack" onSubmit={form.handleSubmit(setReview)}><label>New base units<input aria-invalid={Boolean(form.formState.errors.amount)} aria-describedby={form.formState.errors.amount ? "reissue-amount-error" : "reissue-amount-help"} inputMode="numeric" {...form.register("amount")} />{form.formState.errors.amount ? <small id="reissue-amount-error" className="field-error">{form.formState.errors.amount.message}</small> : <small id="reissue-amount-help">The protocol reviews and commits the amount; it has no public reason field.</small>}</label><button className="button issuer-primary wide" type="submit">Review reissuance <ArrowRight size={16} /></button></form> : <div className="review-stack"><div className="review-row"><span>New units</span><strong>{review.amount}</strong></div><div className="review-row"><span>Verifier</span><strong>Same script, governance spend</strong></div><div className="review-row"><span>Destination</span><strong>Your signer profile's holder covenant</strong></div><div className="review-row"><span>Network fee</span><strong>{issuerNetworkFeeLabel}</strong></div><p className="irreversible-note">This signs and broadcasts a reissuance transaction that creates new regulated units.</p><div className="review-buttons"><button className="button secondary" disabled={busy} type="button" onClick={() => setReview(undefined)}>Edit</button><button className="button issuer-primary" aria-busy={busy} disabled={busy || receiptQuery.isPending || !signerState.walletReady} type="button" onClick={authorize}>{reissuePhase === "validating" ? "Validating…" : reissuePhase === "broadcasting" ? "Signing and broadcasting…" : !signerState.walletReady ? "Synchronize wallet before signing" : "Sign and broadcast reissuance"} <ArrowRight size={16} /></button></div></div>}{message && <p className="inline-message" role="status" aria-live="polite">{message}</p>}</Panel><aside className="setup-aside"><div className="risk-note"><AlertTriangle size={18} /><p><strong>Issuer authority</strong>The DAMP Signer SDK verifies the current anchor, token, holder destination, recreated script, explicit assets, and exact fee before using issuer secrets.</p></div><Panel><h3>Required checks</h3><ul className="check-list"><li><RefreshCw size={15} /> Fresh winning anchor</li><li><Check size={15} /> Token returned</li><li><Check size={15} /> Same verifier script</li><li><Check size={15} /> Holder-only new supply</li></ul></Panel></aside></div>
+    <AppShell section={selected ? `${selected.asset.ticker} — Supply` : "Supply"} title={receipt ? "Reissuance sent" : review ? "Review the reissuance" : "Supply"} back={selected ? { to: `/asset/${selected.deploymentId}`, label: selected.asset.name } : { to: "/assets", label: "Your assets" }} lede="Issued amounts are public on chain. Mint more while this wallet holds the reissuance token.">
+      {!selected ? <div className="notice">No deployment selected. <Link className="text-link" to="/assets">Open it from Your assets</Link>.</div>
+        : selected.publication !== "published" ? <div className="notice">Reissuance starts once the registry files are published. <Link className="text-link" to="/assets">Finish its setup</Link></div>
+        : <div className="stack-xl"><SupplySummary deployment={selected} />{selected.supplyMode !== "issuer-managed" ? <div className="notice">{selected.asset.name} has a fixed supply: the reissuance token was destroyed at issuance, so nobody can mint more.</div>
+        : <div className="split">
+          <div className="split__main stack-lg">
+            {receipt ? <OperationReceiptPanel receipt={receipt} network={selected.network} amountLabel={`${receipt.amount} ${receipt.ticker} base units`} resetLabel="Start a new reissuance" tone="issuer" onReset={() => void startNewReissuance()} />
+              : !review ? <form className="form-stack" onSubmit={form.handleSubmit(setReview)}>
+                <div className="field"><label htmlFor="reissue-amount">New units <span className="field-qualifier">base units</span></label><input id="reissue-amount" className="input input--mono" aria-invalid={Boolean(form.formState.errors.amount)} aria-describedby={form.formState.errors.amount ? "reissue-amount-error" : "reissue-amount-help"} inputMode="numeric" {...form.register("amount")} />{form.formState.errors.amount ? <small id="reissue-amount-error" className="field-error">{form.formState.errors.amount.message}</small> : <small id="reissue-amount-help" className="hint">{selected.asset.ticker} has {selected.asset.precision} decimals; enter the amount in base units, at most 2100000000000000 per reissuance.</small>}</div>
+                <button className="button primary" type="submit">Review reissuance <ArrowRight size={16} aria-hidden="true" /></button>
+              </form>
+              : <div className="stack-md">
+                <dl className="dl dl--review">
+                  <div><dt>New units</dt><dd>{review.amount} base units · {formatUnits(review.amount, selected.asset.precision)} {selected.asset.ticker}</dd></div>
+                  <div><dt>Goes to</dt><dd>Your holder address</dd></div>
+                  <div><dt>Verifier</dt><dd>Same script, governance spend</dd></div>
+                  <div><dt>Network fee</dt><dd>{issuerNetworkFeeLabel()}</dd></div>
+                </dl>
+                <p className="hint">Signing broadcasts a reissuance that creates new regulated units.</p>
+                <div className="button-row"><button className="button secondary" disabled={busy} type="button" onClick={() => setReview(undefined)}>Edit</button><button className="button primary" aria-busy={busy} disabled={busy || receiptQuery.isPending || !signerState.walletReady} type="button" onClick={authorize}>{reissuePhase === "validating" ? "Validating…" : reissuePhase === "broadcasting" ? "Signing and broadcasting…" : !signerState.walletReady ? "Sync wallet before signing" : "Sign and broadcast"} <ArrowRight size={16} aria-hidden="true" /></button></div>
+              </div>}
+            {message && <p className="notice" role="status" aria-live="polite">{message}</p>}
+          </div>
+          <aside className="split__aside sticky stack-lg">
+            <span className="label label--mark">Issuer authority</span>
+            <ul className="checks">
+              <li><span>Issuer control</span>{selected.issuerProfileId === signerState.profileId && selected.issuerDerivationIndex !== undefined ? <Pill tone="good">Attached</Pill> : <Pill tone="danger">Not attached</Pill>}</li>
+              <li><span>Live anchor</span>{anchor.data ? <Pill tone="good">{anchor.data.live.confirmations} conf.</Pill> : anchor.error ? <Pill tone="danger">Failed</Pill> : <Pill tone="warn">Checking</Pill>}</li>
+            </ul>
+            <TechnicalDetails label="What the signer checks"><ul className="bullets"><li>A fresh winning anchor</li><li>The reissuance token returns to this wallet</li><li>The same verifier script</li><li>New supply goes only to a holder covenant</li></ul></TechnicalDetails>
+          </aside>
+        </div>}<SupplyHistory deployment={selected} /></div>}
     </AppShell>
   );
 }

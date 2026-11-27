@@ -21,11 +21,11 @@ import {
 import type { WalletSyncSnapshot, WalletSyncUtxo } from "./wallet-sync";
 
 const hash = (byte: string) => byte.repeat(64);
-const profileId = `liquid-testnet:${hash("a")}`;
+const profileId = `wharfedale/0202020202020202020202020202020202020202020202020202020202020202:${hash("a")}`;
 
 const deployment: Deployment = {
   ...manifestFixture(),
-  network: "liquid-testnet",
+  network: "wharfedale/0202020202020202020202020202020202020202020202020202020202020202",
   policyAsset: hash("1"),
   regulatedAsset: hash("2"),
   verifierAsset: hash("3"),
@@ -77,6 +77,7 @@ function holderUtxo(txByte: string, vout: number, amount: bigint, status: "confi
     scriptPubkey: "51",
     assetConfidential: false,
     valueConfidential: false,
+    deploymentId: deployment.deploymentId,
     holderKey: { derivationIndex: vout, ownerPublicKey: hash("f") },
   };
 }
@@ -99,23 +100,19 @@ function feeUtxo(
     scriptPubkey: "51",
     assetConfidential: confidentiality.asset ?? false,
     valueConfidential: confidentiality.value ?? false,
-    walletKey: { branch: 0, index: vout },
+    walletKey: { branch: 0, index: 0 },
   };
 }
 
 function snapshot(utxos: WalletSyncUtxo[]): WalletSyncSnapshot {
   return {
-    version: 3,
+    version: 5,
     profileId,
-    network: "liquid-testnet",
-    discoveryProvider: "waterfalls-v4",
-    scope: deployment.deploymentId,
-    gapLimit: 10,
-    scannedThrough: { external: 9, change: 9 },
+    network: "wharfedale/0202020202020202020202020202020202020202020202020202020202020202",
     tipHeight: 100,
-    tipHash: hash("b"),
     syncedAt: "2026-08-22T00:00:00.000Z",
-    addresses: [],
+    walletAddress: { confidentialAddress: `wfc1${"q".repeat(60)}`, scriptPubkey: "51" },
+    holders: [{ deploymentId: deployment.deploymentId, derivationIndex: 0, ownerPublicKey: hash("f"), confidentialAddress: `wfc1${"p".repeat(60)}`, scriptPubkey: "51" }],
     utxos,
   };
 }
@@ -207,7 +204,7 @@ describe("transfer funding selection", () => {
       .toThrow(/confirmed spendable balance of 0 DAMP\. 1 DAMP is blacklisted and cannot be spent/i);
 
     expect(() => selectTransferFunding({ snapshot: snapshot([holderUtxo("1", 0, 100n), feeUtxo("2", 0, 10_000n, "unconfirmed")]), deployment, policy, profileId, amount: 50n }))
-      .toThrow(/compatible L-BTC output is pending confirmation/i);
+      .toThrow(/compatible WBTC output is pending confirmation/i);
   });
 
   it("mirrors the signer's one-output fee selection and confidential-change headroom", () => {
@@ -263,16 +260,16 @@ describe("transfer funding selection", () => {
       snapshot: snapshot([holder, ...fees]), deployment, policy, profileId, amount: 50n,
     });
     expect(() => select({ ...confidential, status: "unconfirmed" })).toThrow(/pending confirmation/i);
-    expect(() => select({ ...confidential, status: "spent" })).toThrow(/No confirmed L-BTC output/i);
-    expect(() => select({ ...confidential, assetId: hash("f") })).toThrow(/No confirmed L-BTC output/i);
+    expect(() => select({ ...confidential, status: "spent" })).toThrow(/No confirmed WBTC output/i);
+    expect(() => select({ ...confidential, assetId: hash("f") })).toThrow(/No confirmed WBTC output/i);
     expect(select(confidential).confirmedFees).toBe(fee + 1n);
   });
 
   it("fails closed for missing or cross-network wallet snapshots", () => {
     expect(() => selectTransferFunding({ snapshot: undefined, deployment, policy, profileId, amount: 1n })).toThrow(/balance is unavailable/i);
-    expect(() => selectTransferFunding({ snapshot: { ...snapshot([]), profileId: `liquid-testnet:${hash("f")}` }, deployment, policy, profileId, amount: 1n })).toThrow(/another signer profile/i);
-    expect(() => selectTransferFunding({ snapshot: { ...snapshot([]), network: "elements-regtest" }, deployment, policy, profileId, amount: 1n })).toThrow(/another network/i);
-    expect(() => selectTransferFunding({ snapshot: { ...snapshot([]), scope: hash("f") }, deployment, policy, profileId, amount: 1n })).toThrow(/another deployment/i);
+    expect(() => selectTransferFunding({ snapshot: { ...snapshot([]), profileId: `wharfedale/0202020202020202020202020202020202020202020202020202020202020202:${hash("f")}` }, deployment, policy, profileId, amount: 1n })).toThrow(/another wallet/i);
+    expect(() => selectTransferFunding({ snapshot: { ...snapshot([]), network: `wharfedale/${"03".repeat(32)}` }, deployment, policy, profileId, amount: 1n })).toThrow(/another network/i);
+    expect(() => selectTransferFunding({ snapshot: { ...snapshot([]), holders: [] }, deployment, policy, profileId, amount: 1n })).toThrow(/not synchronized this deployment/i);
     expect(() => selectTransferFunding({ snapshot: snapshot([]), deployment, policy: { ...policy, deploymentId: hash("f") }, profileId, amount: 1n })).toThrow(/policy belongs to another deployment/i);
   });
 });

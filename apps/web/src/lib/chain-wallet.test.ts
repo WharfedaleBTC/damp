@@ -2,7 +2,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { broadcastTransaction, liveAnchorUtxo } from "./chain-wallet";
 import type { Deployment } from "./domain";
 
-const deployment = { network: "liquid-testnet" } as Deployment;
+const deployment = { network: "wharfedale/0202020202020202020202020202020202020202020202020202020202020202" } as Deployment;
 
 describe("chain wallet transport", () => {
   afterEach(() => vi.unstubAllGlobals());
@@ -14,7 +14,7 @@ describe("chain wallet transport", () => {
       txid: "11".repeat(32), vout: 2, transaction: "abcd", spendable: true,
     });
     expect(request).toHaveBeenCalledExactlyOnceWith(
-      `https://blockstream.info/liquidtestnet/api/tx/${"11".repeat(32)}/hex`,
+      `http://esplora.test/esplora/tx/${"11".repeat(32)}/hex`,
       { cache: "no-store" },
     );
   });
@@ -24,7 +24,7 @@ describe("chain wallet transport", () => {
     vi.stubGlobal("fetch", request);
     expect(await broadcastTransaction(deployment, "abcd")).toBe("txid");
     expect(request).toHaveBeenCalledExactlyOnceWith(
-      "https://blockstream.info/liquidtestnet/api/tx",
+      "http://esplora.test/esplora/tx",
       { cache: "no-store", method: "POST", headers: { "Content-Type": "text/plain" }, body: "abcd" },
     );
   });
@@ -33,9 +33,19 @@ describe("chain wallet transport", () => {
     vi.stubGlobal("fetch", vi.fn().mockResolvedValue(new Response(" bad\ntransaction\u0001 ", { status: 400 })));
     const broadcast = broadcastTransaction(deployment, "abcd");
     await expect(broadcast).rejects.toThrow(
-      "Esplora request failed (400) for https://blockstream.info/liquidtestnet/api/tx: bad transaction ",
+      "Esplora request failed (400) for http://esplora.test/esplora/tx: bad transaction ",
     );
     const error = await broadcast.catch((caught: unknown) => caught);
     expect(Object.getPrototypeOf(error)).toBe(Error.prototype);
+  });
+});
+
+describe("chain wallet network binding", () => {
+  it("refuses to broadcast a deployment of another chain", async () => {
+    const request = vi.fn();
+    vi.stubGlobal("fetch", request);
+    await expect(broadcastTransaction({ network: `wharfedale/${"03".repeat(32)}` }, "abcd")).rejects.toThrow(/configured for/);
+    expect(request).not.toHaveBeenCalled();
+    vi.unstubAllGlobals();
   });
 });

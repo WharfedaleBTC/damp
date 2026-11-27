@@ -11,23 +11,22 @@ use std::sync::Arc;
 use damp_core::native_audit::AuditDomain;
 use damp_core::policy::{NeighborProof, SetCommitment, TreeDepth};
 use damp_core::registry::DeploymentNetwork;
-use elements::hashes::{Hash as _, HashEngine as _, sha256};
+use elements::hashes::{HashEngine as _, sha256};
 use elements::pset::PartiallySignedTransaction;
 use elements::schnorr::XOnlyPublicKey;
 use elements::secp256k1_zkp::{self as secp256k1, schnorr::Signature};
-use elements::taproot::{ControlBlock, TapLeafHash, TaprootBuilder, TaprootSpendInfo};
-use elements::{AddressParams, AssetId, BlockHash, Script, Transaction};
+use elements::taproot::{ControlBlock, TapLeafHash, TapNodeHash, TaprootBuilder, TaprootSpendInfo};
+use elements::{AddressParams, AssetId, Script, Transaction};
 use simplicityhl::ast::ElementsJetHinter;
 use simplicityhl::num::U256;
 use simplicityhl::simplicity::jet::elements::{ElementsEnv, ElementsUtxo};
 use simplicityhl::simplicity::{BitMachine, Cmr, RedeemNode, leaf_version};
-use simplicityhl::str::WitnessName;
 use simplicityhl::tracker::DefaultTracker;
 use simplicityhl::types::TypeConstructible;
 use simplicityhl::value::{UIntValue, ValueConstructible};
 use simplicityhl::{
-    Arguments, CompiledProgram, ResolvedType, TemplateProgram, UnstableFeatures, Value,
-    WitnessValues,
+    Arguments, CompiledProgram, ResolvedType, TemplateAst, TemplateProgramWitness, UnstableFeature,
+    UnstableFeatures, Value, WitnessNameToValueMap, WitnessValues,
 };
 
 use crate::covenant::policy::IndexedInputPolicyProof;
@@ -129,17 +128,17 @@ impl CompiledAnchor {
             .script_witness;
         anyhow::ensure!(stack.len() == 4, "unsupported anchor witness shape");
         let program = RedeemNode::decode::<_, _, Elements>(
-            BitIter::from(stack[1].as_slice()),
-            BitIter::from(stack[0].as_slice()),
+            BitIter::from(&stack[1]),
+            BitIter::from(&stack[0]),
         )?;
         anyhow::ensure!(
             program.cmr() == self.cmr(AnchorBranch::Verifier)
-                && stack[2] == program.cmr().as_ref()
+                && stack[2] == *program.cmr().as_ref()
                 && stack[3] == self.control_block(AnchorBranch::Verifier)?.serialize(),
             "transaction does not execute the deployment verifier"
         );
         anyhow::ensure!(
-            program.bounds().cost.is_budget_valid(stack),
+            program.bounds().cost.is_budget_valid(&stack.to_vec()),
             "insufficient witness budget"
         );
         let env = self.environment(pset, 0, AnchorBranch::Verifier, network)?;
@@ -161,6 +160,61 @@ impl CompiledAnchor {
             witness,
             &environment,
             self.control_block(branch)?,
+        )
+    }
+}
+
+/// Where a paused deployment keeps its verifier output: a Taproot output whose only leaf is the
+/// issuer's governance program. Holders' transfers need the verifier program, so none can spend
+/// it; the issuer moves it back under a policy (or anywhere else) with a governance signature.
+#[derive(Debug)]
+pub struct CompiledPause {
+    governance: CompiledProgram,
+    spend_info: TaprootSpendInfo,
+}
+
+impl CompiledPause {
+    #[must_use]
+    pub fn script_pubkey(&self) -> Script {
+        Script::new_v1_p2tr_tweaked(self.spend_info.output_key())
+    }
+
+    fn control_block(&self) -> anyhow::Result<ControlBlock> {
+        self.spend_info
+            .control_block(&(
+                Script::from(self.governance.commit().cmr().as_ref().to_vec()),
+                leaf_version(),
+            ))
+            .ok_or_else(|| anyhow::anyhow!("missing DAMP pause control block"))
+    }
+
+    pub fn environment(
+        &self,
+        pset: &PartiallySignedTransaction,
+        network: DeploymentNetwork,
+    ) -> anyhow::Result<ElementsEnv<Arc<Transaction>>> {
+        build_environment(
+            pset,
+            0,
+            self.governance.commit().cmr(),
+            self.control_block()?,
+            &self.script_pubkey(),
+            network,
+        )
+    }
+
+    pub fn finalize(
+        &self,
+        pset: &PartiallySignedTransaction,
+        witness: &WitnessValues,
+        network: DeploymentNetwork,
+    ) -> anyhow::Result<Vec<Vec<u8>>> {
+        let environment = self.environment(pset, network)?;
+        finalize_program(
+            &self.governance,
+            witness,
+            &environment,
+            self.control_block()?,
         )
     }
 }
@@ -261,7 +315,10 @@ impl Protocol {
         let spend_info = TaprootBuilder::new()
             .add_leaf_with_ver(1, executable, leaf_version())
             .map_err(anyhow::Error::msg)?
-            .add_hidden(1, tapdata_hash(&owner.serialize()))
+            .add_hidden(
+                1,
+                TapNodeHash::from_byte_array(tapdata_hash(&owner.serialize()).to_byte_array()),
+            )
             .map_err(anyhow::Error::msg)?
             .finalize(secp256k1::SECP256K1, unspendable_key())
             .map_err(anyhow::Error::msg)?;
@@ -300,6 +357,24 @@ impl Protocol {
             .map_err(anyhow::Error::msg)?;
         Ok(CompiledAnchor {
             verifier,
+            governance,
+            spend_info,
+        })
+    }
+
+    /// The deployment's pause output script (see [`CompiledPause`]).
+    pub fn pause(&self) -> anyhow::Result<CompiledPause> {
+        let governance = compile(GOVERNANCE_SOURCE, governance_arguments(self.config))?;
+        let spend_info = TaprootBuilder::new()
+            .add_leaf_with_ver(
+                0,
+                Script::from(governance.commit().cmr().as_ref().to_vec()),
+                leaf_version(),
+            )
+            .map_err(anyhow::Error::msg)?
+            .finalize(secp256k1::SECP256K1, unspendable_key())
+            .map_err(anyhow::Error::msg)?;
+        Ok(CompiledPause {
             governance,
             spend_info,
         })
@@ -405,7 +480,7 @@ fn build_environment(
         cmr,
         control_block,
         None,
-        genesis_block_hash(network),
+        crate::network::genesis_block_hash(network),
     ))
 }
 
@@ -446,9 +521,9 @@ fn finalize_program(
 }
 
 fn compile(source: &'static str, arguments: Arguments) -> anyhow::Result<CompiledProgram> {
-    TemplateProgram::new_with_unstable(
+    TemplateAst::new_with_unstable(
         source,
-        &UnstableFeatures::all(),
+        &UnstableFeatures::new([UnstableFeature::Imports]),
         Box::new(ElementsJetHinter),
     )
     .map_err(|error| anyhow::anyhow!(error.to_string()))?
@@ -460,7 +535,7 @@ fn user_arguments(config: ProtocolConfig) -> Arguments {
     argument_map([
         (
             "REGULATED_ASSET_ID",
-            value_u256(config.regulated_asset.into_inner().0),
+            value_u256(config.regulated_asset.to_byte_array()),
         ),
         (
             "VERIFIER_ASSET_AMOUNT",
@@ -468,7 +543,7 @@ fn user_arguments(config: ProtocolConfig) -> Arguments {
         ),
         (
             "VERIFIER_ASSET_ID",
-            value_u256(config.verifier_asset.into_inner().0),
+            value_u256(config.verifier_asset.to_byte_array()),
         ),
     ])
 }
@@ -478,7 +553,7 @@ fn governance_arguments(config: ProtocolConfig) -> Arguments {
         ("ISSUER_PUBKEY", value_u256(config.issuer.serialize())),
         (
             "REGULATED_ASSET_ID",
-            value_u256(config.regulated_asset.into_inner().0),
+            value_u256(config.regulated_asset.to_byte_array()),
         ),
         (
             "VERIFIER_ASSET_AMOUNT",
@@ -486,7 +561,7 @@ fn governance_arguments(config: ProtocolConfig) -> Arguments {
         ),
         (
             "VERIFIER_ASSET_ID",
-            value_u256(config.verifier_asset.into_inner().0),
+            value_u256(config.verifier_asset.to_byte_array()),
         ),
     ])
 }
@@ -500,7 +575,7 @@ fn verifier_arguments(protocol: &Protocol, policy: SetCommitment) -> Arguments {
         ("BLACKLIST_ROOT", value_u256(policy.root().to_byte_array())),
         (
             "REGULATED_ASSET_ID",
-            value_u256(protocol.config.regulated_asset.into_inner().0),
+            value_u256(protocol.config.regulated_asset.to_byte_array()),
         ),
         (
             "USER_EXECUTABLE_LEAF_HASH",
@@ -512,28 +587,28 @@ fn verifier_arguments(protocol: &Protocol, policy: SetCommitment) -> Arguments {
         ),
         (
             "VERIFIER_ASSET_ID",
-            value_u256(protocol.config.verifier_asset.into_inner().0),
+            value_u256(protocol.config.verifier_asset.to_byte_array()),
         ),
     ]);
     let audit = protocol.audit;
     let mut map: HashMap<_, _> = base.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
     map.insert(
-        WitnessName::from_str_unchecked("AUDIT_DEPLOYMENT"),
+        TemplateProgramWitness::parameter_from_str("AUDIT_DEPLOYMENT"),
         value_u256(audit.deployment().to_byte_array()),
     );
     map.insert(
-        WitnessName::from_str_unchecked("AUDIT_EPOCH"),
+        TemplateProgramWitness::parameter_from_str("AUDIT_EPOCH"),
         Value::from(UIntValue::U64(audit.epoch().get())),
     );
     let key = audit.key().to_byte_array();
     map.insert(
-        WitnessName::from_str_unchecked("AUDIT_KEY"),
+        TemplateProgramWitness::parameter_from_str("AUDIT_KEY"),
         Value::tuple([
             Value::from(UIntValue::U1(key[0] & 1)),
             value_u256(key[1..].try_into().expect("public key x")),
         ]),
     );
-    map.into()
+    Arguments::from_map(map)
 }
 
 fn proof_slots<const D: usize>(proofs: &[IndexedInputPolicyProof]) -> anyhow::Result<Value> {
@@ -616,20 +691,21 @@ fn value_u256(bytes: [u8; 32]) -> Value {
 }
 
 fn argument_map<const N: usize>(entries: [(&'static str, Value); N]) -> Arguments {
-    Arguments::from(named_values(entries))
+    Arguments::from_map(
+        entries
+            .into_iter()
+            .map(|(name, value)| (TemplateProgramWitness::parameter_from_str(name), value))
+            .collect(),
+    )
 }
 
 fn witness_map<const N: usize>(entries: [(&'static str, Value); N]) -> WitnessValues {
-    WitnessValues::from(named_values(entries))
-}
-
-fn named_values<const N: usize>(
-    entries: [(&'static str, Value); N],
-) -> HashMap<WitnessName, Value> {
-    entries
-        .into_iter()
-        .map(|(name, value)| (WitnessName::from_str_unchecked(name), value))
-        .collect()
+    WitnessValues::from_map(
+        entries
+            .into_iter()
+            .map(|(name, value)| (TemplateProgramWitness::witness_from_str(name), value))
+            .collect(),
+    )
 }
 
 pub(crate) fn leaf_hash(cmr: Cmr) -> TapLeafHash {
@@ -652,22 +728,6 @@ fn unspendable_key() -> XOnlyPublicKey {
         0x3a, 0xc0,
     ])
     .expect("static NUMS key is valid")
-}
-
-fn genesis_block_hash(network: DeploymentNetwork) -> BlockHash {
-    let bytes = match network {
-        DeploymentNetwork::LiquidTestnet => [
-            0xc1, 0xb1, 0x6a, 0xe2, 0x4f, 0x24, 0x23, 0xae, 0xa2, 0xea, 0x34, 0x55, 0x22, 0x92,
-            0x79, 0x3b, 0x5b, 0x5e, 0x82, 0x99, 0x9a, 0x1e, 0xed, 0x81, 0xd5, 0x6a, 0xee, 0x52,
-            0x8e, 0xda, 0x71, 0xa7,
-        ],
-        DeploymentNetwork::ElementsRegtest => [
-            0x21, 0xca, 0xb1, 0xe5, 0xda, 0x47, 0x18, 0xea, 0x14, 0x0d, 0x97, 0x16, 0x93, 0x17,
-            0x02, 0x42, 0x2f, 0x0e, 0x6a, 0xd9, 0x15, 0xc8, 0xd9, 0xb5, 0x83, 0xca, 0xc2, 0x70,
-            0x6b, 0x2a, 0x90, 0x00,
-        ],
-    };
-    BlockHash::from_byte_array(bytes)
 }
 
 #[cfg(test)]

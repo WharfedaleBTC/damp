@@ -38,10 +38,13 @@ pub struct Fixture {
     pub ids: Vec<String>,
 }
 pub fn fixture() -> anyhow::Result<Fixture> {
-    let network = DeploymentNetwork::ElementsRegtest;
+    // The fake node's block 0 hash, `hash(0)`, displayed as `00…01`.
+    let mut genesis = [0; 32];
+    genesis[0] = 1;
+    let network = DeploymentNetwork::wharfedale(genesis);
     let signer = Signer::new(MNEMONIC, network)?;
     let asset = AssetId::from_byte_array([0xaa; 32]);
-    let mut bytes = asset.into_inner().to_byte_array();
+    let mut bytes = asset.to_byte_array();
     bytes.reverse();
     let mut funding = Vec::new();
     for index in 0..2u32 {
@@ -112,7 +115,8 @@ pub fn fixture() -> anyhow::Result<Fixture> {
         )],
         recipient_address: boot.initial_holder_address.confidential_address.clone(),
         amount: 600.try_into()?,
-        fee: 4000.try_into()?,
+        // Two regulated inputs: the finalized transfer needs about 4.2k at FEE_PER_KVB.
+        fee: 6000.try_into()?,
     })?;
     let credentials = export_audit_credentials_json(
         MNEMONIC,
@@ -242,7 +246,7 @@ async fn rpc(
         "getblockcount" => json!(2),
         "getblockhash" => json!(bh(p[0].as_u64().unwrap() as usize)),
         "getblockchaininfo" => {
-            json!({"chain":"liquidregtest","pruned":false,"initialblockdownload":s.catching_up.load(Ordering::Relaxed),"blocks":2,"headers":2})
+            json!({"chain":"wharfedale-test","genesis_hash":hash(0),"pruned":false,"initialblockdownload":s.catching_up.load(Ordering::Relaxed),"blocks":2,"headers":2})
         }
         "getindexinfo" => json!({"txindex":{"synced":true,"best_block_height":2}}),
         "getblockheader" => {

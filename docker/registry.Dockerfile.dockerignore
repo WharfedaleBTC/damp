@@ -1,0 +1,18 @@
+# Applies to builds using docker/web.Dockerfile (context = the parent of damp/).
+**/target
+**/.git
+**/node_modules
+**/dist
+damp/apps/web/src/generated
+damp/apps/web/public/config.json
+damp/papers
+damp/deps
+wharfedale/docs
+wharfedale-web
+wharfedale-sdk-ts
+simplicity-lending
+demo-prod
+malachite/docs
+malachite/specs
+malachite/terraform
+malachite/assets

@@ -1,12 +1,14 @@
 import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
+import { setRuntimeConfig } from "../lib/runtime-config";
+import { testRuntimeConfig } from "../test/fixtures";
 import { BootstrapRegistryState } from "./bootstrap-registry-state";
 
 afterEach(cleanup);
 
 const base = {
-  network: "liquid-testnet" as const,
+  network: "wharfedale/0202020202020202020202020202020202020202020202020202020202020202" as const,
   txid: "11".repeat(32),
   assetId: "22".repeat(32),
   publication: "pending" as const,
@@ -24,7 +26,7 @@ describe("bootstrap registry state", () => {
     expect(screen.getByText("Issued asset").nextElementSibling).toHaveTextContent("222222222222…2222222222");
     expect(screen.getByText("Issuance transaction").nextElementSibling).toHaveTextContent("111111111111…1111111111");
     expect(screen.getByRole("group", { name: "Registry publication actions" })).toHaveClass("bootstrap-registry-actions");
-    expect(screen.queryByRole("button", { name: /Prepare confirmed registry files/ })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /Prepare the registry files/ })).not.toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: /Check transaction confirmation/ }));
     expect(onCheckConfirmation).toHaveBeenCalledOnce();
   });
@@ -35,7 +37,7 @@ describe("bootstrap registry state", () => {
 
     expect(screen.getByText("Confirmation verified")).toBeInTheDocument();
     expect(screen.queryByRole("button", { name: /Check transaction confirmation/ })).not.toBeInTheDocument();
-    fireEvent.click(screen.getByRole("button", { name: /Prepare confirmed registry files/ }));
+    fireEvent.click(screen.getByRole("button", { name: /Prepare the registry files/ }));
     expect(onPrepareRegistry).toHaveBeenCalledOnce();
   });
 
@@ -45,10 +47,17 @@ describe("bootstrap registry state", () => {
     expect(screen.getByRole("button", { name: /Checking confirmation/ })).toHaveAttribute("aria-busy", "true");
   });
 
-  it("uses an external testnet explorer safely and omits it on regtest", () => {
+  it("links the configured explorer safely and omits it when none is configured", () => {
     const { rerender } = render(<BootstrapRegistryState {...base} confirmations={0} />);
-    expect(screen.getByRole("link", { name: /View transaction/ })).toHaveAttribute("rel", expect.stringContaining("noreferrer"));
-    rerender(<BootstrapRegistryState {...base} network="elements-regtest" confirmations={0} />);
-    expect(screen.queryByRole("link", { name: /View transaction/ })).not.toBeInTheDocument();
+    const link = screen.getByRole("link", { name: /View transaction/ });
+    expect(link).toHaveAttribute("rel", expect.stringContaining("noreferrer"));
+    expect(link.getAttribute("href")).toMatch(/^http:\/\/explorer\.test\/tx\/[0-9a-f]{64}$/);
+    setRuntimeConfig({ ...testRuntimeConfig, explorerUrl: undefined });
+    try {
+      rerender(<BootstrapRegistryState {...base} confirmations={1} />);
+      expect(screen.queryByRole("link", { name: /View transaction/ })).not.toBeInTheDocument();
+    } finally {
+      setRuntimeConfig(testRuntimeConfig);
+    }
   });
 });

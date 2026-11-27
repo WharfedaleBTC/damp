@@ -9,10 +9,10 @@ const mocks = vi.hoisted(() => ({
   validatePolicySnapshot: vi.fn(),
 }));
 
-vi.mock("./github", async (importOriginal) => ({
-  ...await importOriginal<typeof import("./github")>(),
+vi.mock("./registry", async (importOriginal) => ({
+  ...await importOriginal<typeof import("./registry")>(),
   fetchCanonicalRegistryFile: mocks.fetchCanonicalRegistryFile,
-  registryPathForVerifierScript: vi.fn(() => Promise.resolve("registry/policies/custom/snapshot.json")),
+  registryPathForVerifierScript: vi.fn(() => Promise.resolve(`policies/${"09".repeat(32)}/${"aa".repeat(32)}.json`)),
 }));
 
 vi.mock("./store", () => ({
@@ -48,7 +48,7 @@ const snapshot: PolicySnapshot = {
 
 const deployment: Deployment = {
   ...manifestFixture(),
-  network: "elements-regtest",
+  network: "wharfedale/0202020202020202020202020202020202020202020202020202020202020202",
   policyAsset: "01".repeat(32),
   regulatedAsset: "02".repeat(32),
   verifierAsset: "03".repeat(32),
@@ -68,10 +68,9 @@ const deployment: Deployment = {
   confirmations: 2,
   activeAnchor: `${"13".repeat(32)}:0`,
   publication: "published",
-  registryRepository: "example/custom-registry",
 };
 
-describe("policy registry source binding", () => {
+describe("policy registry resolution", () => {
   beforeEach(() => {
     vi.clearAllMocks();
     mocks.getPolicySnapshot.mockResolvedValue(snapshot);
@@ -82,22 +81,18 @@ describe("policy registry source binding", () => {
     });
   });
 
-  it("fails closed when the pinned custom source removed a policy even if an old cache exists", async () => {
+  it("fails closed when the registry no longer has a policy even if an old cache exists", async () => {
     mocks.fetchCanonicalRegistryFile.mockResolvedValue(undefined);
     await expect(resolvePolicySnapshot(deployment, snapshot.verifierScriptPubkey)).rejects.toThrow(/not published/i);
-    expect(mocks.fetchCanonicalRegistryFile).toHaveBeenCalledWith(
-      "registry/policies/custom/snapshot.json",
-      fetch,
-      "example/custom-registry",
-    );
+    expect(mocks.fetchCanonicalRegistryFile).toHaveBeenCalledWith(`policies/${deploymentId}/${"aa".repeat(32)}.json`);
     expect(mocks.getPolicySnapshot).not.toHaveBeenCalled();
   });
 
-  it("accepts and stores only canonical bytes fetched from the pinned custom source", async () => {
+  it("accepts and stores only canonical bytes fetched from the registry", async () => {
     mocks.fetchCanonicalRegistryFile.mockResolvedValue(`${JSON.stringify(snapshot, null, 2)}\n`);
     await expect(resolvePolicySnapshot(deployment, snapshot.verifierScriptPubkey)).resolves.toEqual(snapshot);
     expect(mocks.validatePolicySnapshot).toHaveBeenCalledWith(snapshot);
-    expect(mocks.putPolicySnapshot).toHaveBeenCalledWith(snapshot, expect.any(String), "example/custom-registry");
+    expect(mocks.putPolicySnapshot).toHaveBeenCalledWith(snapshot, expect.any(String));
   });
 
   it("loads and validates the complete predecessor chain for reporting", async () => {
@@ -120,12 +115,8 @@ describe("policy registry source binding", () => {
     });
 
     await expect(resolvePolicyHistory(deployment, latest)).resolves.toEqual([snapshot, latest]);
-    expect(mocks.fetchCanonicalRegistryFile).toHaveBeenCalledWith(
-      `registry/policies/${deploymentId}/${parentScriptHash}.json`,
-      fetch,
-      "example/custom-registry",
-    );
-    expect(mocks.putPolicySnapshot).toHaveBeenCalledWith(snapshot, parentScriptHash, "example/custom-registry");
+    expect(mocks.fetchCanonicalRegistryFile).toHaveBeenCalledWith(`policies/${deploymentId}/${parentScriptHash}.json`);
+    expect(mocks.putPolicySnapshot).toHaveBeenCalledWith(snapshot, parentScriptHash);
   });
 
   it("rejects a predecessor that does not match the successor policy root", async () => {

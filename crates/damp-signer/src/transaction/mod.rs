@@ -20,9 +20,9 @@ pub(crate) use crate::utxo::validation::{
     decode_confidential_wallet_utxo, decode_utxo, inspect_utxos,
 };
 pub(crate) use amounts::{
-    MAX_EXPLICIT_MONEY, transaction_surjection_domain, verify_transaction_amounts,
+    MAX_EXPLICIT_MONEY, ensure_issuance_amount, transaction_surjection_domain,
+    verify_transaction_amounts,
 };
 pub(crate) use fee::validate_network_fee;
-pub(crate) use pset::{
-    add_validated_input, finalize_lwk_wallet_inputs, set_lwk_genesis_hash, set_lwk_genesis_hash_for,
-};
+pub use fee::{FEE_PER_KVB, minimum_fee};
+pub(crate) use pset::{add_validated_input, finalize_wallet_inputs};

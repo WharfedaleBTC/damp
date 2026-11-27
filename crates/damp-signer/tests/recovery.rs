@@ -5,14 +5,14 @@ use damp_core::{
     native_audit::{AuditError, MAX_NATIVE_AUDIT_VALUE, RecoveryBound},
     registry::{AssetMetadata, DeploymentManifest, PolicySnapshot, SupplyMode},
 };
-use elements::{AssetId, LockTime, OutPoint, Script, Transaction, TxIn, TxOut, hashes::Hash as _};
+use elements::{AssetId, LockTime, OutPoint, Script, Transaction, TxIn, TxOut};
 use simplicity_damp_signer::{
     Error, Signer,
     audit::{
         ApplicationBounds, AuxiliaryFailure, AuxiliaryStatus, RecoveryError, RecoveryOutcome,
         RecoveryRequest, RecoveryStatus,
     },
-    keys::{HolderKeyLocator, KeyIndex, WalletBranch, WalletKeyLocator},
+    keys::{HolderKeyLocator, WalletKeyLocator},
     network::DeploymentNetwork,
     ops::request::{BootstrapRequest, TransferRequest},
     transaction::{TransactionEncodingError, TransactionRecord},
@@ -213,7 +213,7 @@ fn recovery_outcomes_keep_availability_and_application_bounds_distinct() {
 #[test]
 fn native_and_json_recovery_execute_the_actual_transfer_and_return_public_fields()
 -> anyhow::Result<()> {
-    let network = DeploymentNetwork::ElementsRegtest;
+    let network = DeploymentNetwork::wharfedale([2; 32]);
     let signer = Signer::new(MNEMONIC, network)?;
     let asset = AssetId::from_byte_array([0xaa; 32]);
     let funding = [
@@ -249,15 +249,12 @@ fn native_and_json_recovery_execute_the_actual_transfer_and_return_public_fields
             &boot.txid,
             3,
             &boot.transaction,
-            Some(WalletKeyLocator {
-                branch: WalletBranch::Change,
-                index: KeyIndex::ZERO,
-            }),
+            Some(WalletKeyLocator::WALLET),
             None,
         )],
         recipient_address: boot.initial_holder_address.confidential_address.clone(),
         amount: 600.try_into()?,
-        fee: 4000.try_into()?,
+        fee: 5250.try_into()?,
     })?;
     let transaction: TransactionRecord = transfer.transaction.parse()?;
     let request = RecoveryRequest::new(
@@ -296,7 +293,7 @@ fn native_and_json_recovery_execute_the_actual_transfer_and_return_public_fields
     assert_eq!(public_wire, serde_json::to_value(public)?);
     assert_eq!(public_wire["outputs"][1]["amount"], serde_json::Value::Null);
     assert!(matches!(
-        Signer::new(MNEMONIC, DeploymentNetwork::LiquidTestnet)?.recover_audit(&request),
+        Signer::new(MNEMONIC, DeploymentNetwork::wharfedale([3; 32]))?.recover_audit(&request),
         Err(Error::Network(_))
     ));
     let other = Signer::new(
@@ -308,7 +305,9 @@ fn native_and_json_recovery_execute_the_actual_transfer_and_return_public_fields
         Err(Error::Recovery(RecoveryError::Native(AuditError::AuditKey)))
     ));
     let mut altered = transaction.into_transaction();
-    altered.input[0].witness.script_witness[0][0] ^= 1;
+    let mut stack = altered.input[0].witness.script_witness.to_vec();
+    stack[0][0] ^= 1;
+    altered.input[0].witness.script_witness = stack.into();
     let malformed = RecoveryRequest::new(
         boot.deployment,
         boot.initial_policy,

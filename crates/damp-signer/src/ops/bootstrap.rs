@@ -4,8 +4,7 @@ use damp_core::registry::{
     DeploymentManifest, PROTOCOL_ID, PolicySnapshot, REGISTRY_SCHEMA, SupplyMode,
 };
 use elements::bitcoin::PublicKey as BitcoinPublicKey;
-use elements::hashes::Hash as _;
-use elements::issuance::ContractHash;
+use elements::issuance::{AssetEntropy, ContractHash};
 use elements::pset::{Output, PartiallySignedTransaction};
 use elements::{AssetId, Script};
 
@@ -19,15 +18,14 @@ use crate::network::DeploymentNetwork;
 use crate::ops::request::BootstrapRequest;
 use crate::ops::review::BootstrapResult;
 use crate::ops::review::OperationReview;
+use crate::seed::Seed;
 use crate::transaction::{
     add_validated_input, add_wallet_metadata, decode_confidential_wallet_utxo,
-    finalize_lwk_wallet_inputs, input_needs_confidential_change, set_lwk_genesis_hash_for,
-    wallet_address,
+    finalize_wallet_inputs, input_needs_confidential_change, wallet_address,
 };
-use lwk_signer::SwSigner;
 
 pub fn bootstrap(
-    signer: &SwSigner,
+    signer: &Seed,
     network: DeploymentNetwork,
     request: BootstrapRequest,
 ) -> anyhow::Result<BootstrapResult> {
@@ -37,6 +35,7 @@ pub fn bootstrap(
         "at least one confirmation is required"
     );
     let supply = request.issued_supply.get();
+    crate::transaction::ensure_issuance_amount(supply)?;
     let fee = request.fee.get();
     let policy_asset = crate::utxo::asset_id(request.policy_asset);
     let mut candidates = request
@@ -145,7 +144,6 @@ pub fn bootstrap(
     let token_address = wallet_address(signer, request.network, token_locator)?;
 
     let mut pset = PartiallySignedTransaction::new_v2();
-    set_lwk_genesis_hash_for(&mut pset, request.network, policy_asset)?;
     for utxo in &selected {
         add_validated_input(&mut pset, utxo);
     }
@@ -154,12 +152,14 @@ pub fn bootstrap(
         regulated_input.issuance_value_amount = Some(supply);
         regulated_input.issuance_inflation_keys =
             matches!(request.supply_mode, SupplyMode::IssuerManaged).then_some(1);
-        regulated_input.issuance_asset_entropy = Some(contract_hash.to_byte_array());
+        regulated_input.issuance_asset_entropy =
+            Some(AssetEntropy::from_byte_array(contract_hash.to_byte_array()));
         regulated_input.blinded_issuance = Some(0);
         let verifier_input = &mut pset.inputs_mut()[1];
         verifier_input.issuance_value_amount = Some(1);
         verifier_input.issuance_inflation_keys = None;
-        verifier_input.issuance_asset_entropy = Some(contract_hash.to_byte_array());
+        verifier_input.issuance_asset_entropy =
+            Some(AssetEntropy::from_byte_array(contract_hash.to_byte_array()));
         verifier_input.blinded_issuance = Some(0);
     }
     pset.add_output(Output::new_explicit(
@@ -221,8 +221,7 @@ pub fn bootstrap(
             // A single value-only output can legitimately need a zero adaptive
             // blinder (for example when its confidential inputs are equivalent
             // to explicit commitments). Range proofs cannot encode a zero
-            // blinder. Split normalized L-BTC change across two internal wallet
-            // addresses so the first receives a fresh blinder and the second
+            // blinder. Split normalized fee-asset change into two outputs so the first receives a fresh blinder and the second
             // balances it. Both assets stay explicit as the covenants require.
             anyhow::ensure!(
                 policy_change >= 2,
@@ -230,15 +229,9 @@ pub fn bootstrap(
             );
             let first_value = policy_change / 2;
             let change_values = [first_value, policy_change - first_value];
-            for (index, value) in change_values.into_iter().enumerate() {
-                let address = wallet_address(
-                    signer,
-                    request.network,
-                    &WalletKeyLocator {
-                        branch: crate::keys::WalletBranch::Change,
-                        index: crate::keys::KeyIndex::try_from(u32::try_from(index)?)?,
-                    },
-                )?;
+            for value in change_values {
+                // Both halves pay the wallet's one key.
+                let address = wallet_address(signer, request.network, &WalletKeyLocator::WALLET)?;
                 let index = pset.outputs().len();
                 pset.add_output(Output::new_explicit(
                     address.script_pubkey(),
@@ -286,7 +279,7 @@ pub fn bootstrap(
         add_wallet_metadata(signer, &mut pset, index, locator, &utxo.txout.script_pubkey)?;
         wallet_indexes.push(index);
     }
-    finalize_lwk_wallet_inputs(signer, &mut pset, &wallet_indexes)?;
+    finalize_wallet_inputs(signer, network, &mut pset, &wallet_indexes)?;
     let extracted_transaction = pset.extract_tx()?;
     let transaction: elements::Transaction =
         elements::encode::deserialize(&elements::encode::serialize(&extracted_transaction))
@@ -317,7 +310,9 @@ pub fn bootstrap(
         );
         anyhow::ensure!(
             pset.outputs()[index].asset_surjection_proof
-                == transaction.output[index].witness.surjection_proof,
+                == crate::blinding::present_surjection(
+                    transaction.output[index].witness.surjection_proof.clone()
+                ),
             "bootstrap token surjection proof changed during canonical serialization"
         );
     }

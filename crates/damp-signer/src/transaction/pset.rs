@@ -1,10 +1,13 @@
 use anyhow::Context;
-use damp_core::registry::{DeploymentManifest, DeploymentNetwork};
-use elements::AssetId;
+use damp_core::registry::DeploymentNetwork;
 use elements::pset::{Input, PartiallySignedTransaction};
-use lwk_common::Signer as _;
-use lwk_signer::SwSigner;
+use elements::secp256k1_zkp::{Message, SECP256K1};
+use elements::sighash::{Prevouts, SighashCache};
+use elements::{SchnorrSighashType, TxOut};
 
+use crate::keys::wallet::WalletKey;
+use crate::keys::{KeyIndex, WalletBranch, WalletKeyLocator};
+use crate::seed::Seed;
 use crate::utxo::validated::ValidatedUtxo;
 
 pub fn add_validated_input(pset: &mut PartiallySignedTransaction, utxo: &ValidatedUtxo) -> usize {
@@ -17,58 +20,101 @@ pub fn add_validated_input(pset: &mut PartiallySignedTransaction, utxo: &Validat
     index
 }
 
-pub fn set_lwk_genesis_hash(
-    pset: &mut PartiallySignedTransaction,
-    deployment: &DeploymentManifest,
-) -> anyhow::Result<()> {
-    set_lwk_genesis_hash_for(
-        pset,
-        deployment.network(),
-        crate::utxo::asset_id(deployment.policy_asset()),
-    )
-}
-
-pub fn set_lwk_genesis_hash_for(
-    pset: &mut PartiallySignedTransaction,
-    deployment_network: DeploymentNetwork,
-    policy_asset: AssetId,
-) -> anyhow::Result<()> {
-    let network = match deployment_network {
-        DeploymentNetwork::LiquidTestnet => lwk_common::Network::TestnetLiquid,
-        DeploymentNetwork::ElementsRegtest => {
-            let params = lwk_common::ElementsParamsBuilder::new()
-                .with_policy_asset(policy_asset)
-                .build()?;
-            lwk_common::Network::CustomElements(params)
-        }
-    };
-    lwk_common::set_genesis_hash(pset, &network);
-    Ok(())
-}
-
-pub fn finalize_lwk_wallet_inputs(
-    signer: &SwSigner,
+/// Sign the wallet inputs at `expected_indexes` on the Taproot key path (`SIGHASH_DEFAULT`,
+/// Elements' Taproot sighash committing to the chain's genesis hash). Each input must carry the
+/// derivation recorded by [`crate::keys::wallet::add_wallet_metadata`]; no other input may.
+pub fn finalize_wallet_inputs(
+    signer: &Seed,
+    network: DeploymentNetwork,
     pset: &mut PartiallySignedTransaction,
     expected_indexes: &[usize],
 ) -> anyhow::Result<()> {
-    let signed = signer
-        .sign(pset)
-        .map_err(|error| anyhow::anyhow!("LWK signing failed: {error:?}"))?;
+    let with_derivation: Vec<usize> = pset
+        .inputs()
+        .iter()
+        .enumerate()
+        .filter(|(_, input)| !input.bip32_derivation.is_empty())
+        .map(|(index, _)| index)
+        .collect();
     anyhow::ensure!(
-        signed == expected_indexes.len() as u32,
-        "LWK signed an unexpected input set"
+        with_derivation == expected_indexes,
+        "wallet signing found an unexpected input set"
     );
-    for index in expected_indexes {
+    let prevouts: Vec<TxOut> = pset
+        .inputs()
+        .iter()
+        .map(|input| {
+            input
+                .witness_utxo
+                .clone()
+                .context("input is missing its spent output")
+        })
+        .collect::<anyhow::Result<_>>()?;
+    let transaction = pset
+        .extract_tx()
+        .map_err(|error| anyhow::anyhow!("could not assemble the transaction: {error}"))?;
+    let genesis = crate::network::genesis_block_hash(network);
+    let mut cache = SighashCache::new(&transaction);
+    for &index in expected_indexes {
         let input = pset
-            .inputs_mut()
-            .get_mut(*index)
+            .inputs()
+            .get(index)
             .context("signed wallet input index is out of range")?;
         anyhow::ensure!(
-            input.partial_sigs.len() == 1,
-            "wallet input needs exactly one signature"
+            input.bip32_derivation.len() == 1,
+            "wallet input needs exactly one key"
         );
-        let (public_key, signature) = input.partial_sigs.iter().next().expect("checked length");
-        input.final_script_witness = Some(vec![signature.clone(), public_key.to_bytes()]);
+        let (_, (fingerprint, path)) = input
+            .bip32_derivation
+            .iter()
+            .next()
+            .expect("checked length");
+        anyhow::ensure!(
+            *fingerprint == signer.fingerprint(),
+            "wallet input belongs to another signer"
+        );
+        let locator = wallet_locator(path)?;
+        let key = WalletKey::derive(signer, &locator)?;
+        anyhow::ensure!(
+            prevouts[index].script_pubkey == key.script_pubkey(),
+            "wallet key does not own the input"
+        );
+        let hash = cache
+            .taproot_key_spend_signature_hash(
+                index,
+                &Prevouts::All(&prevouts),
+                SchnorrSighashType::Default,
+                genesis,
+            )
+            .map_err(|error| anyhow::anyhow!("taproot sighash: {error}"))?;
+        let tweaked =
+            elements::schnorr::TapTweak::tap_tweak(key.keypair(), SECP256K1, None).to_inner();
+        let signature =
+            SECP256K1.sign_schnorr(&Message::from_digest(hash.to_byte_array()), &tweaked);
+        pset.inputs_mut()[index].final_script_witness =
+            Some(elements::Witness::from_slice(&[signature.serialize()]));
     }
     Ok(())
+}
+
+/// The wallet locator of `m/86'/1'/0'/branch/index`.
+fn wallet_locator(
+    path: &elements::bitcoin::bip32::DerivationPath,
+) -> anyhow::Result<WalletKeyLocator> {
+    use elements::bitcoin::bip32::ChildNumber;
+    let steps: Vec<ChildNumber> = path.into_iter().copied().collect();
+    let [
+        ChildNumber::Hardened { index: 86 },
+        ChildNumber::Hardened { index: 1 },
+        ChildNumber::Hardened { index: 0 },
+        ChildNumber::Normal { index: branch },
+        ChildNumber::Normal { index },
+    ] = steps[..]
+    else {
+        anyhow::bail!("wallet input has a non-wallet derivation path");
+    };
+    Ok(WalletKeyLocator {
+        branch: WalletBranch::try_from(branch)?,
+        index: KeyIndex::try_from(index)?,
+    })
 }

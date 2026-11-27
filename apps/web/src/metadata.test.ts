@@ -4,13 +4,12 @@ import { describe, expect, it } from "vitest";
 
 const html = readFileSync(resolve("index.html"), "utf8");
 const manifest = JSON.parse(readFileSync(resolve("public/site.webmanifest"), "utf8")) as Record<string, string>;
-const publicUrl = "https://blockstreamresearch.github.io/damp/";
 
 describe("public DAMP metadata", () => {
-  it("uses the canonical GitHub Pages URL for SEO and sharing", () => {
-    expect(html).toContain(`<link rel="canonical" href="${publicUrl}"`);
-    expect(html).toContain(`<meta property="og:url" content="${publicUrl}"`);
-    expect(html).toContain(`"url": "${publicUrl}"`);
+  it("does not pin a hosted origin: each Wharfedale deployment serves the app itself", () => {
+    expect(html).not.toContain('rel="canonical"');
+    expect(html).not.toContain("og:url");
+    expect(html).not.toMatch(/github\.io|blockstream\.info|liquidtestnet/);
   });
 
   it("uses DAMP consistently in public page and app labels", () => {

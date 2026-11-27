@@ -14,20 +14,15 @@ pub struct Chain {
 }
 impl Chain {
     pub fn new(config: ProviderConfig, network: DeploymentNetwork) -> anyhow::Result<Self> {
-        ensure!(
-            network == DeploymentNetwork::LiquidTestnet
-                || matches!(config, ProviderConfig::Rpc { .. }),
-            "Elements regtest requires local RPC"
-        );
         if let ProviderConfig::Esplora { url } = &config {
             let u = reqwest::Url::parse(url).map_err(|_| anyhow::anyhow!("invalid Esplora URL"))?;
             ensure!(
-                u.scheme() == "https"
+                (u.scheme() == "https" || (u.scheme() == "http" && is_loopback(&u)))
                     && u.username().is_empty()
                     && u.password().is_none()
                     && u.query().is_none()
                     && u.fragment().is_none(),
-                "Esplora requires HTTPS without credentials, query or fragment"
+                "Esplora requires HTTPS (or HTTP to loopback) without credentials, query or fragment"
             );
         }
         Ok(Self {
@@ -134,14 +129,11 @@ impl Chain {
         s.trim().parse().context("invalid provider block hash")
     }
     pub fn readiness(&self) -> anyhow::Result<Value> {
-        let genesis = self.hash(0)?;
-        if self.network == DeploymentNetwork::LiquidTestnet {
-            ensure!(
-                genesis.to_string()
-                    == "a771da8e52ee6ad581ed1e9a99825e5b3b7992225534eaa2ae23244fe26ab1c1",
-                "provider genesis does not match Liquid testnet"
-            );
-        }
+        let expected = damp_signer::network::genesis_block_hash(self.network);
+        ensure!(
+            self.hash(0)? == expected,
+            "provider genesis does not match the deployment network"
+        );
         if !self.is_rpc() {
             let tip = self.height()?;
             self.hash(tip)?;
@@ -149,12 +141,9 @@ impl Chain {
         }
         let info = self.rpc("getblockchaininfo", json!([]))?;
         ensure!(
-            info["chain"]
-                == if self.network == DeploymentNetwork::ElementsRegtest {
-                    "liquidregtest"
-                } else {
-                    "liquidtestnet"
-                },
+            info["genesis_hash"]
+                .as_str()
+                .is_none_or(|hash| hash == expected.to_string()),
             "node network mismatch"
         );
         ensure!(
@@ -255,6 +244,18 @@ impl Chain {
         Ok(v["status"]["confirmed"] == false || height(&v["status"]["block_height"])? > through)
     }
 }
+/// Plain HTTP is accepted only for a provider on this machine (a local Wharfedale Esplora).
+pub(crate) fn is_loopback(url: &reqwest::Url) -> bool {
+    match url.host_str() {
+        Some("localhost") => true,
+        Some(host) => host
+            .trim_start_matches('[')
+            .trim_end_matches(']')
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback()),
+        None => false,
+    }
+}
 fn height(v: &Value) -> anyhow::Result<u32> {
     v.as_u64()
         .and_then(|n| u32::try_from(n).ok())
@@ -308,6 +309,23 @@ mod tests {
         net::TcpListener,
     };
     #[test]
+    fn esplora_requires_https_except_on_loopback() {
+        let network = DeploymentNetwork::wharfedale([2; 32]);
+        for (url, accepted) in [
+            ("https://esplora.example/api", true),
+            ("http://127.0.0.1:3002", true),
+            ("http://localhost:3002/api", true),
+            ("http://[::1]:3002", true),
+            ("http://esplora.example/api", false),
+            ("http://127.0.0.2.example:3002", false),
+            ("https://user:pass@esplora.example/api", false),
+            ("https://esplora.example/api?key=1", false),
+        ] {
+            let config = ProviderConfig::Esplora { url: url.into() };
+            assert_eq!(Chain::new(config, network).is_ok(), accepted, "{url}");
+        }
+    }
+    #[test]
     fn esplora_transport_checks_snapshot_data_outspends_and_redacts_failures() -> anyhow::Result<()>
     {
         let tx = damp_signer::transaction::TransactionRecord::new(elements::Transaction {
@@ -323,11 +341,7 @@ mod tests {
         let block = format!("{:064x}", 2);
         let previous = format!("{:064x}", 1);
         let mut expected = vec![
-            (
-                "/block-height/0".into(),
-                200,
-                "a771da8e52ee6ad581ed1e9a99825e5b3b7992225534eaa2ae23244fe26ab1c1".into(),
-            ),
+            ("/block-height/0".into(), 200, "02".repeat(32)),
             ("/blocks/tip/height".into(), 200, "2".into()),
             ("/block-height/2".into(), 200, block.clone()),
             (
@@ -393,7 +407,7 @@ mod tests {
             config: ProviderConfig::Esplora {
                 url: format!("http://127.0.0.1:{port}"),
             },
-            network: DeploymentNetwork::LiquidTestnet,
+            network: DeploymentNetwork::wharfedale([2; 32]),
             client: Client::builder()
                 .no_proxy()
                 .redirect(reqwest::redirect::Policy::none())

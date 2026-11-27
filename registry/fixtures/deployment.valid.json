@@ -1,7 +1,7 @@
 {
   "schema": "simplicity-damp-registry-v1",
   "protocol": "simplicity-damp/v0.2",
-  "network": "elements-regtest",
+  "network": "wharfedale/0202020202020202020202020202020202020202020202020202020202020202",
   "policyAsset": "0101010101010101010101010101010101010101010101010101010101010101",
   "regulatedAsset": "87d94a7e8975f55d949b24091ee7754d37d3c25e611a2548e7b524ba985e8d0e",
   "verifierAsset": "81c628cd3170001ae60b4cfaba1c5b2cf12130da2a0b7ae21a7086aff1f5a050",

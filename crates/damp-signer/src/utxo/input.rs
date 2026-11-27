@@ -1,5 +1,4 @@
 use damp_core::ledger::{ConsensusTxid, Outpoint};
-use elements::hashes::Hash as _;
 use elements::{Transaction, TxOut};
 use serde::{Deserialize, Serialize};
 

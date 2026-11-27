@@ -16,7 +16,7 @@ export function auditProgressMessage(progress: AuditProgress): string {
   switch (progress.phase) {
     case "node-catching-up":
       if (progress.transactionIndexEnabled === false)
-        return "Node prerequisite missing: enable txindex on your archival Elements node, then wait for chain and transaction index sync. Cancel this report while configuring the node.";
+        return "Node prerequisite missing: enable txindex on the Wharfedale node the report service reads, then wait for chain and transaction index sync. Cancel this report while configuring the node.";
       return `Node catching up: ${progress.blocks ?? 0} blocks validated, ${progress.headers ?? 0} headers received. Waiting for chain and transaction index sync.`;
     case "index-catching-up":
       return `Index catching up: block ${progress.height} of ${progress.throughHeight}. Committed public history survives a restart.`;

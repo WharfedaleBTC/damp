@@ -12,6 +12,7 @@ pub mod audit;
 pub mod keys;
 pub mod network;
 pub mod ops;
+pub mod seed;
 pub mod utxo;
 pub mod wire;
 

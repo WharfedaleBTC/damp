@@ -1,4 +1,4 @@
-//! Local SDK runner; only Elements regtest and Liquid testnet are supported.
+//! Local SDK runner for Wharfedale deployments (network `wharfedale/<genesis hash>`).
 use anyhow::Context;
 use simplicity_damp_signer::network::DeploymentNetwork;
 use simplicity_damp_signer::wire::{
@@ -14,11 +14,11 @@ fn main() -> anyhow::Result<()> {
     let args = std::env::args().skip(1).collect::<Vec<_>>();
     anyhow::ensure!(
         args.len() >= 2,
-        "usage: damp-audit new-wallet WALLET_FILE | OPERATION WALLET_FILE NETWORK < request.json"
+        "usage: damp-audit new-wallet WALLET_FILE | OPERATION WALLET_FILE wharfedale/GENESIS_HASH < request.json"
     );
     let path = PathBuf::from(&args[1]);
     if args[0] == "new-wallet" {
-        let (_, mnemonic) = lwk_signer::SwSigner::random(false)?;
+        let mnemonic = simplicity_damp_signer::seed::Seed::random_mnemonic();
         let mut options = OpenOptions::new();
         options.write(true).create_new(true);
         #[cfg(unix)]
@@ -36,11 +36,10 @@ fn main() -> anyhow::Result<()> {
         args.len() == 3 || (args[0] == "export-audit-credentials" && args.len() == 5),
         "network is required; export optionally takes REQUEST_JSON and NEW_OUTPUT_FILE"
     );
-    let network = match args[2].as_str() {
-        "elements-regtest" => DeploymentNetwork::ElementsRegtest,
-        "liquid-testnet" => DeploymentNetwork::LiquidTestnet,
-        _ => anyhow::bail!("only regtest and Liquid testnet are supported"),
-    };
+    // `wharfedale/<genesis hash>`: the hash is `getblockchaininfo`'s `genesis_hash`.
+    let network: DeploymentNetwork = args[2]
+        .parse()
+        .map_err(|error: String| anyhow::anyhow!("network: {error}"))?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;

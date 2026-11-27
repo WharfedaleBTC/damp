@@ -1,20 +1,27 @@
 import { StrictMode } from "react";
 import { createRoot } from "react-dom/client";
-import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { RouterProvider } from "@tanstack/react-router";
-import { router } from "./router";
+import { StartupError } from "./components/startup-error";
+import { userFacingError } from "./lib/domain";
+import { loadRuntimeConfig, verifyConfiguredChain } from "./lib/runtime-config";
 import "./styles.css";
 
-const queryClient = new QueryClient({
-  defaultOptions: {
-    queries: { staleTime: 15_000, retry: 1, refetchOnWindowFocus: false },
-  },
-});
+const root = createRoot(document.getElementById("root")!);
 
-createRoot(document.getElementById("root")!).render(
-  <StrictMode>
-    <QueryClientProvider client={queryClient}>
-      <RouterProvider router={router} />
-    </QueryClientProvider>
-  </StrictMode>,
-);
+async function start() {
+  try {
+    const config = await loadRuntimeConfig();
+    await verifyConfiguredChain(config);
+  } catch (error) {
+    root.render(<StartupError message={userFacingError(error)} />);
+    return;
+  }
+  // The app modules read the runtime configuration, so they load only after it is in place.
+  const { App } = await import("./app");
+  root.render(
+    <StrictMode>
+      <App />
+    </StrictMode>,
+  );
+}
+
+void start();

@@ -7,7 +7,7 @@ vi.mock("../generated/damp-signer/simplicity_damp_signer", () => ({
   generateMnemonic: vi.fn(() => "generated words"),
 }));
 
-describe("LWK signer module initialization", () => {
+describe("signer module initialization", () => {
   beforeEach(() => {
     init.mockReset();
     vi.resetModules();
@@ -18,7 +18,7 @@ describe("LWK signer module initialization", () => {
     const signer = await import("./damp-signer");
 
     await expect(signer.generateMnemonic()).rejects.toThrow(
-      "The LWK signer module could not be initialized: WASM asset unavailable",
+      "The DAMP signer module could not be initialized: WASM asset unavailable",
     );
 
     init.mockResolvedValueOnce(undefined);

@@ -17,7 +17,7 @@ describe("current public-data storage", () => {
     const store = await import("./store");
     const createObjectStore = vi.fn();
     state.options!.upgrade({ createObjectStore });
-    expect(state.name).toBe("simplicity-damp");
+    expect(state.name).toBe("simplicity-damp-wharfedale");
     expect(state.version).toBe(1);
     expect(createObjectStore.mock.calls).toEqual([
       ["deployments", { keyPath: "deploymentId" }],
@@ -25,7 +25,6 @@ describe("current public-data storage", () => {
     ]);
 
     const deploymentId = "11".repeat(32), scriptHash = "22".repeat(32);
-    expect(store.snapshotKey(deploymentId, scriptHash))
-      .not.toBe(store.snapshotKey(deploymentId, scriptHash, "example/custom"));
+    expect(store.snapshotKey(deploymentId, scriptHash)).toBe(`${deploymentId}:${scriptHash}`);
   });
 });

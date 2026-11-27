@@ -1,7 +1,7 @@
 use crate::keys;
+use crate::seed::Seed;
 use damp_core::registry::DeploymentManifest;
 use elements::secp256k1_zkp::{Keypair, Message, Secp256k1};
-use lwk_signer::SwSigner;
 use serde::Deserialize;
 
 #[derive(Deserialize)]
@@ -11,7 +11,7 @@ pub struct SignReportRequest {
     pub report_json: String,
 }
 pub(crate) fn sign_report(
-    signer: &SwSigner,
+    signer: &Seed,
     request: SignReportRequest,
 ) -> anyhow::Result<serde_json::Value> {
     let id = request.deployment.deployment_id();
@@ -19,7 +19,7 @@ pub(crate) fn sign_report(
     let value: serde_json::Value = serde_json::from_str(&request.report_json)?;
     anyhow::ensure!(
         value["deploymentId"] == id.to_string()
-            && value["network"].as_str() == Some(request.deployment.network().as_str()),
+            && value["network"].as_str() == Some(request.deployment.network().as_string().as_str()),
         "report deployment mismatch"
     );
     let index =

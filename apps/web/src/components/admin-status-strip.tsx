@@ -1,3 +1,6 @@
+import { shortHash } from "../lib/domain";
+
+/** The active deployment at a glance: name, live verifier anchor, policy depth, confirmations. */
 export function AdminStatusStrip({
   deploymentName,
   liveAnchorTxid,
@@ -10,25 +13,25 @@ export function AdminStatusStrip({
   confirmations: number;
 }) {
   return (
-    <section className="admin-status-strip" aria-label="Active deployment status">
-      <div className="admin-status-item deployment">
-        <span className="status-light" aria-hidden="true" />
-        <span className="admin-status-copy">
-          <small>Deployment</small>
-          <strong title={deploymentName}>{deploymentName}</strong>
-        </span>
+    <section className="spec" aria-label="Active deployment status">
+      <div className="spec__cell">
+        <span className="spec__term">Deployment</span>
+        <span className="spec__value spec__value--text" title={deploymentName}>{deploymentName}</span>
       </div>
-      <div className="admin-status-item">
-        <small>Live anchor</small>
+      <div className="spec__cell">
+        <span className="spec__term">Live anchor</span>
         {liveAnchorTxid
-          ? <code title={liveAnchorTxid}>{liveAnchorTxid}</code>
-          : <strong>Resolving…</strong>}
+          ? <code className="spec__value" title={liveAnchorTxid}>{shortHash(liveAnchorTxid, 10, 6)}:0</code>
+          : <span className="spec__value">Resolving…</span>}
       </div>
-      <div className="admin-status-item">
-        <small>Depth / capacity</small>
-        <strong>{treeDepth === undefined ? "Not resolved" : `D${treeDepth} / ${2 ** treeDepth}`}</strong>
+      <div className="spec__cell">
+        <span className="spec__term">Depth / capacity</span>
+        <span className="spec__value">{treeDepth === undefined ? "Not resolved" : `D${treeDepth} / ${2 ** treeDepth}`}</span>
       </div>
-      <span className={`pill ${confirmations > 0 ? "good" : "warn"}`}>{confirmations} confirmations</span>
+      <div className="spec__cell">
+        <span className="spec__term">Chain</span>
+        <span className="spec__value"><span className={`badge ${confirmations > 0 ? "badge--signal" : "badge--caution"}`}>{confirmations} confirmations</span></span>
+      </div>
     </section>
   );
 }

@@ -13,7 +13,7 @@ import { deploymentImportState, loadDeploymentState } from "./deployments";
 
 const base = {
   ...manifestFixture(),
-  network: "elements-regtest",
+  network: "wharfedale/0202020202020202020202020202020202020202020202020202020202020202",
   policyAsset: "01".repeat(32),
   regulatedAsset: "02".repeat(32),
   verifierAsset: "03".repeat(32),
@@ -89,19 +89,18 @@ describe("deployment operation gating", () => {
     expect(select).not.toHaveBeenCalled();
   });
 
-  it("reconciles custom-registry deployments against their pinned source", async () => {
-    const custom = localDeploymentSchema.parse({ ...base, publication: "published", registryRepository: "example/registry" });
-    const customCatalog = vi.fn(() => Promise.resolve([{ deploymentId: custom.deploymentId, manifest: publicManifest(custom) }]));
+  it("never shows locally stored deployments of another chain", async () => {
+    const current = localDeploymentSchema.parse({ ...base, publication: "pending" });
+    const otherChain = { ...current, deploymentId: "0c".repeat(32), network: `wharfedale/${"03".repeat(32)}` };
     const state = await loadDeploymentState({
       catalog: () => Promise.resolve([]),
-      customCatalog,
-      local: () => Promise.resolve([custom]),
-      activeId: () => Promise.resolve(custom.deploymentId),
+      local: () => Promise.resolve([otherChain, current]),
+      activeId: () => Promise.resolve(otherChain.deploymentId),
       select: vi.fn(() => Promise.resolve()),
-      validate: () => Promise.resolve(custom.deploymentId),
+      validate: vi.fn(),
     });
-    expect(customCatalog).toHaveBeenCalledWith("example/registry");
-    expect(state.active?.registryRepository).toBe("example/registry");
+    expect(state.deployments.map((deployment) => deployment.deploymentId)).toEqual([current.deploymentId]);
+    expect(state.activeId).toBe(current.deploymentId);
   });
 
   it("retains unpublished issuer work without treating stale published records as supported", async () => {

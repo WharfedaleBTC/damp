@@ -1,11 +1,15 @@
 import { z } from "zod";
 
+import { configuredNetwork, networkLabel as configuredNetworkLabel, networkSchema } from "./runtime-config";
+
 export const HASH = /^[0-9a-f]{64}$/;
 export const SCRIPT = /^(?:[0-9a-f]{2})+$/;
 export const OUTPOINT = /^[0-9a-f]{64}:[0-9]+$/;
 export const registrySchema = "simplicity-damp-registry-v1" as const;
 export const protocolId = "simplicity-damp/v0.2" as const;
 export const maximumAssetBaseUnits = (1n << 63n) - 1n;
+/** Wharfedale rejects an explicit issuance above MAX_MONEY for every asset; DAMP issuances are explicit. */
+export const maximumIssuanceBaseUnits = 2_100_000_000_000_000n;
 export const supportedTreeDepths = [4, 5, 6] as const;
 
 const hash = z.string().regex(HASH);
@@ -19,7 +23,7 @@ export const assetMetadataSchema = z.object({
 export const deploymentManifestSchema = z.object({
   schema: z.literal(registrySchema),
   protocol: z.literal(protocolId),
-  network: z.enum(["liquid-testnet", "elements-regtest"]),
+  network: networkSchema,
   policyAsset: hash,
   regulatedAsset: hash,
   verifierAsset: hash,
@@ -37,6 +41,7 @@ export const deploymentManifestSchema = z.object({
   contractBundleHash: hash,
   audit: z.object({publicKey:z.string().regex(/^0[23][0-9a-f]{64}$/),epoch:z.number().int().positive().max(Number.MAX_SAFE_INTEGER)}).strict(),
 }).strict().superRefine((deployment, context) => {
+  requireConfiguredNetworkIssue(deployment.network, context);
   if (new Set([deployment.policyAsset, deployment.regulatedAsset, deployment.verifierAsset]).size !== 3) {
     context.addIssue({
       code: "custom",
@@ -63,9 +68,8 @@ export const localDeploymentSchema = deploymentManifestSchema.extend({
   activeAnchor: z.string().regex(OUTPOINT).optional(),
   issuerDerivationIndex: z.number().int().min(0).max(0x7fff_ffff).optional(),
   issuerFingerprint: z.string().regex(/^[0-9a-f]{8}$/).optional(),
-  issuerProfileId: z.string().regex(/^(liquid-testnet|elements-regtest):[0-9a-f]{64}$/).optional(),
+  issuerProfileId: z.string().regex(/^wharfedale\/[0-9a-f]{64}:[0-9a-f]{64}$/).optional(),
   publication: z.enum(["local", "pending", "published"]),
-  registryRepository: z.string().regex(/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/).optional(),
 }).strict().superRefine((deployment, context) => {
   const authorityFields = [deployment.issuerDerivationIndex, deployment.issuerFingerprint, deployment.issuerProfileId];
   const present = authorityFields.filter((value) => value !== undefined).length;
@@ -79,8 +83,23 @@ export const localDeploymentSchema = deploymentManifestSchema.extend({
 
 export type Deployment = z.infer<typeof localDeploymentSchema>;
 
+/**
+ * A deployment is usable only on the chain this app is configured for (`/config.json`).
+ * Records of another chain fail validation instead of being signed for the wrong genesis.
+ */
+function requireConfiguredNetworkIssue(network: string, context: z.RefinementCtx) {
+  const expected = configuredNetwork();
+  if (network !== expected) {
+    context.addIssue({
+      code: "custom",
+      path: ["network"],
+      message: `Deployment network ${network} does not match the configured network ${expected}.`,
+    });
+  }
+}
+
 export function networkLabel(network: DeploymentManifest["network"]) {
-  return network === "liquid-testnet" ? "Liquid testnet" : "Elements regtest";
+  return configuredNetworkLabel(network);
 }
 
 export function supplyModeLabel(mode: DeploymentManifest["supplyMode"]) {
@@ -112,7 +131,7 @@ export function publicManifest(deployment: Deployment): DeploymentManifest {
   const { deploymentId: _deploymentId, confirmations: _confirmations, activeAnchor: _activeAnchor,
     issuerDerivationIndex: _issuerDerivationIndex, issuerFingerprint: _issuerFingerprint,
     issuerProfileId: _issuerProfileId,
-    publication: _publication, registryRepository: _registryRepository, ...manifest } = deployment;
+    publication: _publication, ...manifest } = deployment;
   return deploymentManifestSchema.parse(manifest);
 }
 

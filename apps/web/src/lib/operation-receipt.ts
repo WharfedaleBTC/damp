@@ -2,13 +2,14 @@ import { z } from "zod";
 
 import type { Deployment } from "./domain";
 import { receiptStorage } from "./receipt-storage";
+import { requireConfiguredNetwork, transactionExplorerUrl as configuredExplorerUrl } from "./runtime-config";
 
 const hash = z.string().regex(/^[0-9a-f]{64}$/);
 
 export const operationReceiptSchema = z.object({
   schema: z.literal("simplicity-damp-operation-receipt-v3"),
   deploymentId: hash,
-  signerProfileId: z.string().regex(/^(liquid-testnet|elements-regtest):[0-9a-f]{64}$/),
+  signerProfileId: z.string().regex(/^wharfedale\/[0-9a-f]{64}:[0-9a-f]{64}$/),
   operation: z.enum(["transfer", "reissuance"]),
   txid: hash,
   amount: z.string().regex(/^[1-9][0-9]*$/),
@@ -68,8 +69,12 @@ export function operationReceiptQueryKey(deploymentId: string | undefined, opera
   return ["operation-receipt", deploymentId ?? "none", operation, signerProfileId ?? "locked"] as const;
 }
 
+/** `${explorerUrl}/tx/<txid>` on the configured chain's explorer; undefined when none is configured. */
 export function transactionExplorerUrl(network: Deployment["network"], txid: string) {
-  return network === "liquid-testnet"
-    ? `https://blockstream.info/liquidtestnet/tx/${txid}`
-    : undefined;
+  try {
+    requireConfiguredNetwork(network);
+  } catch {
+    return undefined;
+  }
+  return configuredExplorerUrl(txid);
 }

@@ -1,7 +1,9 @@
 use serde_json::{Value, json};
 use simplicity_damp_core::ledger::{Outpoint, Txid};
 use simplicity_damp_core::policy::{PolicySet, TreeDepth};
-use simplicity_damp_core::registry::{BlacklistEntry, DeploymentManifest, PolicySnapshot};
+use simplicity_damp_core::registry::{
+    BlacklistEntry, DeploymentManifest, DeploymentNetwork, PolicySnapshot,
+};
 
 fn manifest_json() -> Value {
     serde_json::from_str(include_str!(
@@ -20,7 +22,7 @@ fn registry_fixtures_round_trip_with_the_same_identity() {
     assert_eq!(manifest.deployment_id(), policy.deployment_id());
     assert_eq!(
         manifest.deployment_id().to_string(),
-        "ef885297eaa75868748190579b5f91aeb9fd84c385a58858c39991965f04a373"
+        "fcfcfa9f9ac2229d0ccdc946f69c12d3dc508e9294ba78b105a14ccab3be703b"
     );
     assert_eq!(serde_json::to_value(manifest).unwrap(), manifest_json());
     assert_eq!(serde_json::to_value(policy).unwrap(), snapshot_json());
@@ -62,6 +64,9 @@ fn manifest_cannot_deserialize_invalid_values_or_cross_field_combinations() {
         ("verifierAsset", manifest_json()["regulatedAsset"].clone()),
         ("reissuanceToken", json!("11".repeat(32))),
         ("unexpected", json!(true)),
+        ("network", json!("elements-regtest")),
+        ("network", json!(format!("wharfedale/{}", "0".repeat(63)))),
+        ("network", json!(format!("wharfedale/{}", "AB".repeat(32)))),
     ] {
         let mut candidate = manifest_json();
         candidate[field] = value;
@@ -123,4 +128,22 @@ fn notes_do_not_change_consensus_commitments() {
     );
     assert!(BlacklistEntry::new(outpoint, Some("x".repeat(281))).is_err());
     assert!(serde_json::from_value::<BlacklistEntry>(json!({"txid":"XX","vout":0})).is_err());
+}
+
+#[test]
+fn network_is_the_displayed_genesis_hash_and_binds_the_deployment_identity() {
+    let mut genesis = [0u8; 32];
+    genesis[0] = 0xaa;
+    let network = DeploymentNetwork::wharfedale(genesis);
+    let text = network.as_string();
+    assert_eq!(text, format!("wharfedale/{}aa", "00".repeat(31)));
+    assert_eq!(text.parse::<DeploymentNetwork>().unwrap(), network);
+    assert_eq!(network.genesis_hash(), genesis);
+
+    let fixture: DeploymentManifest = serde_json::from_value(manifest_json()).unwrap();
+    assert_eq!(fixture.network(), DeploymentNetwork::wharfedale([2; 32]));
+    let mut other = manifest_json();
+    other["network"] = json!(text);
+    let other: DeploymentManifest = serde_json::from_value(other).unwrap();
+    assert_ne!(other.deployment_id(), fixture.deployment_id());
 }

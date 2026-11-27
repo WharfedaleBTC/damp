@@ -3,8 +3,8 @@ import { z } from "zod";
 import type { Deployment } from "./domain";
 import { EsploraRequestError, esploraOutspendSchema, getEsploraJson as getJson } from "./esplora-client";
 export { EsploraRequestError } from "./esplora-client";
+import { esploraUrl, requireConfiguredNetwork } from "./runtime-config";
 
-export const liquidTestnetEsploraUrl = "https://blockstream.info/liquidtestnet/api";
 const MAX_ANCHOR_HOPS = 2_048;
 
 const transactionStatusSchema = z.object({
@@ -38,10 +38,19 @@ export type AnchorPoint = {
   confirmations: number;
 };
 
+/** One verifier output on the way from the genesis anchor to the live one. */
+export type AnchorHop = {
+  txid: string;
+  scriptPubkey: string;
+  blockHeight?: number;
+};
+
 export type AnchorTraversal = {
   genesis: string;
   live: AnchorPoint;
   path: string[];
+  /** Every verifier output in order, genesis first: a changed script marks a governance spend. */
+  hops: AnchorHop[];
   tipHeight: number;
 };
 
@@ -63,19 +72,16 @@ export class AnchorConflictError extends Error {
   }
 }
 
+/** The configured Wharfedale Esplora API; a deployment of another chain is rejected. */
 export function esploraUrlForDeployment(deployment: Pick<Deployment, "network">): string {
-  if (deployment.network === "liquid-testnet") return liquidTestnetEsploraUrl;
-  const configured = localStorage.getItem("simplicity-damp:regtest-esplora")?.trim();
-  if (!configured) {
-    throw new Error("Open Regtest public provider in deployment import or credential export, save this chain's Esplora API URL, then retry.");
-  }
-  return configured.replace(/\/$/, "");
+  requireConfiguredNetwork(deployment.network, "This deployment");
+  return esploraUrl();
 }
 
 /**
  * Follow the unique verifier token from the manifest's genesis outpoint to the current unspent
  * output. Every transition is checked against the anchor index convention and the fixed verifier
- * asset/value. The chain, rather than GitHub, decides which conflicting anchor spend won.
+ * asset/value. The chain, rather than the registry, decides which conflicting anchor spend won.
  */
 export async function traverseLiveAnchor(
   deployment: Pick<Deployment, "genesisAnchor" | "verifierAsset" | "verifierAssetAmount">,
@@ -89,6 +95,7 @@ export async function traverseLiveAnchor(
   const baseUrl = esploraUrl.replace(/\/$/, "");
   const tipHeight = await getTextNumber(request, `${baseUrl}/blocks/tip/height`);
   const path: string[] = [];
+  const hops: AnchorHop[] = [];
   const visited = new Set<string>();
   let currentTxid = genesisTxid;
 
@@ -101,6 +108,7 @@ export async function traverseLiveAnchor(
     const transaction = transactionSchema.parse(await getJson(request, `${baseUrl}/tx/${currentTxid}`));
     if (transaction.txid !== currentTxid) throw new Error("Esplora returned a transaction with the wrong txid.");
     validateAnchorOutput(transaction.vout[0], deployment);
+    hops.push({ txid: currentTxid, scriptPubkey: transaction.vout[0].scriptpubkey, blockHeight: transaction.status.block_height });
 
     const outspend = outspendSchema.parse(await getJson(request, `${baseUrl}/tx/${currentTxid}/outspend/0`));
     if (!outspend.spent) {
@@ -115,6 +123,7 @@ export async function traverseLiveAnchor(
           confirmations: confirmationsAtTip(transaction.status, tipHeight),
         },
         path,
+        hops,
         tipHeight,
       };
     }

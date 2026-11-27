@@ -16,6 +16,7 @@ export function classifyRegulatedFunds(
   const blocked = new Set(policy.entries.map((entry) => `${entry.txid}:${entry.vout}`));
   const confirmed = snapshot.utxos.filter((utxo) =>
     utxo.source === "holder"
+    && utxo.deploymentId === deployment.deploymentId
     && utxo.assetId === deployment.regulatedAsset
     && utxo.status === "confirmed"
   );

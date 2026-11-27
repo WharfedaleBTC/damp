@@ -1,6 +1,5 @@
 use damp_core::ledger::{ConsensusTxid, Outpoint};
 use elements::confidential::{Asset, Nonce, Value};
-use elements::hashes::Hash as _;
 use elements::{AssetId, Script, Transaction, TxOut, TxOutWitness};
 use serde_json::json;
 use simplicity_damp_signer::utxo::{InputSource, InputStatus, Ownership, Utxo, UtxoError};

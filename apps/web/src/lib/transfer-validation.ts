@@ -14,6 +14,7 @@ import {
   type PolicySnapshot,
 } from "./domain";
 import type { WalletSyncSnapshot, WalletSyncUtxo } from "./wallet-sync";
+import { faucetUrl, nativeTicker } from "./runtime-config";
 
 export const maxTransferInputs = 10;
 export const minimumTransferFee = 500n;
@@ -58,11 +59,12 @@ export function estimateTransferFee(regulatedInputCount: number) {
     throw new TransferValidationError("context", "input-count", `Transfers require between 1 and ${maxTransferInputs} regulated inputs.`);
   }
   // Conservative native-proof estimate for the signer's recipient/change shape.
-  // Apply 100 sats/kvB and retain the test-network fee floor and upper bound.
+  // The signer requires 100 fee-asset base units per 1000 vbytes (vsize = ceil(weight / 4)),
+  // ten times Wharfedale's relay minimum; keep a small floor and an upper bound.
   const estimatedWeight = 210_000n + BigInt(regulatedInputCount - 1) * 800n;
   const estimatedVsize = (estimatedWeight + 3n) / 4n;
-  const lwkDefaultFee = (estimatedVsize * 100n + 999n) / 1_000n;
-  const fee = lwkDefaultFee < minimumTransferFee ? minimumTransferFee : lwkDefaultFee;
+  const rateFee = (estimatedVsize * 100n + 999n) / 1_000n;
+  const fee = rateFee < minimumTransferFee ? minimumTransferFee : rateFee;
   if (fee < minimumTransferFee || fee > maximumTransferFee) {
     throw new TransferValidationError("context", "fee-bounds", "Network fee is outside the supported test transaction bounds.");
   }
@@ -121,19 +123,19 @@ export function selectTransferFunding(input: {
     throw new TransferValidationError("context", "wallet-unavailable", "Wallet balance is unavailable. Refresh synchronization before reviewing a transfer.", true);
   }
   if (snapshot.profileId !== profileId) {
-    throw new TransferValidationError("context", "wallet-profile", "The synchronized wallet belongs to another signer profile. Switch profiles and refresh.");
+    throw new TransferValidationError("context", "wallet-profile", "The synchronized wallet belongs to another wallet. Refresh the wallet.");
   }
   if (snapshot.network !== deployment.network) {
-    throw new TransferValidationError("context", "wallet-network", "The synchronized wallet belongs to another network. Switch profiles and refresh.");
+    throw new TransferValidationError("context", "wallet-network", "The synchronized wallet belongs to another network. Refresh the wallet.");
   }
-  if (snapshot.scope !== deployment.deploymentId) {
-    throw new TransferValidationError("context", "wallet-deployment", "The synchronized wallet belongs to another deployment. Refresh the selected deployment wallet.");
+  if (!snapshot.holders.some((holder) => holder.deploymentId === deployment.deploymentId)) {
+    throw new TransferValidationError("context", "wallet-deployment", "The wallet has not synchronized this deployment yet. Refresh the wallet.", true);
   }
   if (policy.deploymentId !== deployment.deploymentId) {
     throw new TransferValidationError("context", "policy-deployment", "The resolved policy belongs to another deployment. Recheck the live anchor.");
   }
   const blacklist = new Set(policy.entries.map((entry) => `${entry.txid}:${entry.vout}`));
-  const regulated = snapshot.utxos.filter((utxo) => utxo.source === "holder" && utxo.assetId === deployment.regulatedAsset);
+  const regulated = snapshot.utxos.filter((utxo) => utxo.source === "holder" && utxo.deploymentId === deployment.deploymentId && utxo.assetId === deployment.regulatedAsset);
   const confirmed = regulated.filter((utxo) => utxo.status === "confirmed");
   const pending = regulated.filter((utxo) => utxo.status === "unconfirmed");
   const blacklisted = confirmed.filter((utxo) => blacklist.has(`${utxo.txid}:${utxo.vout}`));
@@ -189,13 +191,13 @@ export function selectTransferFunding(input: {
   const pendingFees = total(pendingFeeCandidates);
   if (!feeOutput) {
     const pendingHint = pendingFeeCandidates.some(compatibleFeeOutput)
-      ? " A compatible L-BTC output is pending confirmation."
+      ? ` A compatible ${nativeTicker()} output is pending confirmation.`
       : total(confirmedFeeCandidates) >= fee
         ? " DAMP needs one compatible fee output; smaller outputs cannot be combined in this transaction. Request another test output or consolidate them first."
-        : deployment.network === "liquid-testnet"
-          ? " Request Liquid testnet funds, then refresh the wallet."
-          : " Fund one signer wallet output from the local Elements node, then refresh the wallet.";
-    throw new TransferValidationError("context", "insufficient-fee", `No confirmed L-BTC output can pay the estimated ${fee} satoshi fee.${pendingHint}`, true);
+        : faucetUrl()
+          ? " Request funds from the faucet, then refresh the wallet."
+          : ` Fund one signer wallet output with ${nativeTicker()}, then refresh the wallet.`;
+    throw new TransferValidationError("context", "insufficient-fee", `No confirmed ${nativeTicker()} output can pay the estimated ${fee} base-unit fee.${pendingHint}`, true);
   }
   const confirmedFees = BigInt(feeOutput.amount);
 

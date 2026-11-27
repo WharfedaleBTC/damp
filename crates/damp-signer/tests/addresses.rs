@@ -11,13 +11,17 @@ const MNEMONIC: &str =
 fn address_parsing_cannot_bypass_confidentiality_or_network_checks()
 -> Result<(), Box<dyn std::error::Error>> {
     for network in [
-        DeploymentNetwork::ElementsRegtest,
-        DeploymentNetwork::LiquidTestnet,
+        DeploymentNetwork::wharfedale([2; 32]),
+        DeploymentNetwork::wharfedale([3; 32]),
     ] {
         let signer = Signer::new(MNEMONIC, network)?;
         let derived = signer.wallet_address(WalletBranch::Receive, 0.try_into()?)?;
         let address = derived.confidential_address;
-        assert_eq!(address.network(), network);
+        assert!(address.to_string().starts_with("wfc1"));
+        assert_eq!(
+            address.as_address().params,
+            &simplicity_damp_signer::network::ADDRESS_PARAMS
+        );
         assert_eq!(address.to_string().parse::<ConfidentialAddress>()?, address);
         let encoded = serde_json::to_value(&address)?;
         assert_eq!(
@@ -76,7 +80,7 @@ fn holder_validation_retains_the_parsed_address_and_deployment_binding()
             .validate_recipient_address(&changed.try_into()?, recipient.address())
             .is_err()
     );
-    let other_network = Signer::new(MNEMONIC, DeploymentNetwork::LiquidTestnet)?;
+    let other_network = Signer::new(MNEMONIC, DeploymentNetwork::wharfedale([3; 32]))?;
     assert!(
         other_network
             .validate_recipient_address(&deployment, recipient.address())

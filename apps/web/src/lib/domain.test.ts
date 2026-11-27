@@ -13,7 +13,7 @@ const hash = "11".repeat(32);
 const xonly = "79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798";
 const manifest = {
   ...manifestFixture(),
-  network: "liquid-testnet",
+  network: "wharfedale/0202020202020202020202020202020202020202020202020202020202020202",
   policyAsset: "01".repeat(32),
   regulatedAsset: "02".repeat(32),
   verifierAsset: "03".repeat(32),
@@ -44,6 +44,9 @@ describe("registry schemas", () => {
   });
   it("rejects mainnet and unknown manifest fields", () => {
     expect(() => deploymentManifestSchema.parse({ ...manifest, network: "liquid-mainnet" })).toThrow();
+    expect(() => deploymentManifestSchema.parse({ ...manifest, network: "liquid-testnet" })).toThrow();
+    expect(() => deploymentManifestSchema.parse({ ...manifest, network: `wharfedale/${"03".repeat(32)}` }))
+      .toThrow(/does not match the configured network/);
     expect(() => deploymentManifestSchema.parse({ ...manifest, verifierProgramHash: hash })).toThrow();
   });
 

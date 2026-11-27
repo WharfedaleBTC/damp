@@ -1,9 +1,7 @@
+use crate::seed::Seed;
 use anyhow::Context;
 use elements::confidential::{Asset, AssetBlindingFactor, Value, ValueBlindingFactor};
-use elements::hashes::Hash as _;
 use elements::{AssetId, OutPoint, TxOutSecrets, Txid};
-use lwk_common::Signer as _;
-use lwk_signer::SwSigner;
 
 use crate::utxo::input::InspectedUtxo;
 use crate::utxo::input::Utxo;
@@ -12,7 +10,7 @@ use super::unblind::unblind_value_only;
 use super::validated::ValidatedUtxo;
 
 pub fn decode_utxo(
-    signer: &SwSigner,
+    signer: &Seed,
     value: &Utxo,
     expected_asset: AssetId,
 ) -> anyhow::Result<ValidatedUtxo> {
@@ -20,14 +18,14 @@ pub fn decode_utxo(
 }
 
 pub fn decode_confidential_wallet_utxo(
-    signer: &SwSigner,
+    signer: &Seed,
     value: &Utxo,
     expected_asset: AssetId,
 ) -> anyhow::Result<ValidatedUtxo> {
     decode_utxo_inner(signer, value, DecodePurpose::WalletFunding(expected_asset))
 }
 
-pub fn inspect_utxos(signer: &SwSigner, values: &[Utxo]) -> anyhow::Result<Vec<InspectedUtxo>> {
+pub fn inspect_utxos(signer: &Seed, values: &[Utxo]) -> anyhow::Result<Vec<InspectedUtxo>> {
     values
         .iter()
         .map(|value| {
@@ -52,7 +50,7 @@ enum DecodePurpose {
 }
 
 fn decode_utxo_inner(
-    signer: &SwSigner,
+    signer: &Seed,
     value: &Utxo,
     purpose: DecodePurpose,
 ) -> anyhow::Result<ValidatedUtxo> {
@@ -93,24 +91,16 @@ fn decode_utxo_inner(
                 );
                 key.secret_key()
             } else {
-                signer
-                    .slip77_master_blinding_key()
-                    .map_err(|error| anyhow::anyhow!("LWK SLIP77 key unavailable: {error:?}"))?
-                    .blinding_private_key(&txout.script_pubkey)
+                wallet_blinding_key(signer, value, &txout)?
             };
             unblind_value_only(&txout, asset, key)?
         }
-        (Asset::Confidential(_), Value::Confidential(_)) => {
-            let master = signer
-                .slip77_master_blinding_key()
-                .map_err(|error| anyhow::anyhow!("LWK SLIP77 key unavailable: {error:?}"))?;
-            txout
-                .unblind(
-                    elements::secp256k1_zkp::SECP256K1,
-                    master.blinding_private_key(&txout.script_pubkey),
-                )
-                .context("could not unblind selected UTXO with this signer")?
-        }
+        (Asset::Confidential(_), Value::Confidential(_)) => txout
+            .unblind(
+                elements::secp256k1_zkp::SECP256K1,
+                wallet_blinding_key(signer, value, &txout)?,
+            )
+            .context("could not unblind selected UTXO with this signer")?,
         _ => anyhow::bail!("selected UTXO is null or partially blinded"),
     };
     let validated = ValidatedUtxo {
@@ -132,4 +122,21 @@ fn decode_utxo_inner(
         );
     }
     Ok(validated)
+}
+
+/// The blinding key of a wallet coin: its locator's key must own the output script.
+fn wallet_blinding_key(
+    signer: &Seed,
+    value: &Utxo,
+    txout: &elements::TxOut,
+) -> anyhow::Result<elements::secp256k1_zkp::SecretKey> {
+    let locator = value
+        .wallet_key()
+        .context("a confidential wallet UTXO needs its wallet key locator")?;
+    let key = crate::keys::wallet::WalletKey::derive(signer, locator)?;
+    anyhow::ensure!(
+        key.script_pubkey() == txout.script_pubkey,
+        "wallet locator does not own the selected UTXO"
+    );
+    Ok(key.blinding_key())
 }

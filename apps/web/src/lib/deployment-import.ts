@@ -12,8 +12,10 @@ import {
   type PolicySnapshot,
 } from "./domain";
 import { esploraUrlForDeployment, traverseLiveAnchor } from "./esplora";
-import { deploymentRegistryPath, verifyCanonicalRegistryFile } from "./github";
+import { deploymentRegistryPath, verifyCanonicalRegistryFile } from "./registry";
 import { resolvePolicySnapshot, sha256Hex } from "./policy-registry";
+import { registryFileUrl } from "./registry";
+import { requireConfiguredNetwork } from "./runtime-config";
 import {
   getDeployment,
   putDeployment,
@@ -44,15 +46,30 @@ const defaultDependencies: PublicImportDependencies = {
   resolvePolicy: resolvePolicySnapshot,
 };
 
+/**
+ * A manifest is pasted JSON, a 64-hex deployment ID (read from the registry), or a URL.
+ * Whatever the source, import still requires the exact bytes in the configured registry.
+ */
 export async function readPublicManifestSource(value: string, request: typeof fetch = fetch) {
   const source = value.trim();
-  if (!source) throw new Error("Paste a deployment manifest or HTTPS URL.");
+  if (!source) throw new Error("Paste a deployment manifest, deployment ID or URL.");
   if (source.startsWith("{")) return JSON.parse(source) as unknown;
 
-  const url = new URL(source);
-  const loopback = ["127.0.0.1", "localhost", "[::1]"].includes(url.hostname);
-  if (url.protocol !== "https:" && !(url.protocol === "http:" && loopback)) {
-    throw new Error("Deployment URLs must use HTTPS (or loopback HTTP for local testing).");
+  let url: URL;
+  if (/^[0-9a-f]{64}$/.test(source)) {
+    // The configured registry directory (from /config.json).
+    url = new URL(registryFileUrl(deploymentRegistryPath(source)));
+  } else {
+    try {
+      url = new URL(source, typeof location === "undefined" ? undefined : location.href);
+    } catch {
+      throw new Error("Paste a deployment manifest, deployment ID or URL.");
+    }
+    const loopback = ["127.0.0.1", "localhost", "[::1]"].includes(url.hostname);
+    const sameOrigin = typeof location !== "undefined" && url.origin === location.origin;
+    if (url.protocol !== "https:" && !sameOrigin && !(url.protocol === "http:" && loopback)) {
+      throw new Error("Deployment URLs must be same-origin, HTTPS, or loopback HTTP.");
+    }
   }
   const response = await request(url, {
     cache: "no-store",
@@ -71,17 +88,15 @@ export async function readPublicManifestSource(value: string, request: typeof fe
 export async function validatePublicDeploymentImport(
   value: string,
   dependencies: Partial<PublicImportDependencies> = {},
-  registryRepository?: string,
 ): Promise<PublicDeploymentImport> {
   const deps = { ...defaultDependencies, ...dependencies };
   const raw = await readPublicManifestSource(value, deps.request);
+  if (raw && typeof raw === "object" && "network" in raw && typeof raw.network === "string") {
+    requireConfiguredNetwork(raw.network, "This deployment");
+  }
   const manifest = deploymentManifestSchema.parse(raw);
   const deploymentId = await deps.validateDeployment(manifest);
-  if (registryRepository) {
-    await deps.verifyCanonicalManifest(deploymentRegistryPath(deploymentId), manifest, deps.request, registryRepository);
-  } else {
-    await deps.verifyCanonicalManifest(deploymentRegistryPath(deploymentId), manifest);
-  }
+  await deps.verifyCanonicalManifest(deploymentRegistryPath(deploymentId), manifest);
 
   // Public import deliberately creates no issuer-key locator. The temporary
   // published state is used only to resolve and validate the canonical policy;
@@ -91,7 +106,6 @@ export async function validatePublicDeploymentImport(
     deploymentId,
     confirmations: 0,
     publication: "published",
-    registryRepository,
   });
   const anchor = await deps.traverseAnchor(temporary, esploraUrlForDeployment(temporary));
   if (anchor.live.confirmations < 1) throw new Error("Live anchor must be confirmed before import.");
@@ -123,14 +137,14 @@ export async function persistPublicDeploymentImport(result: PublicDeploymentImpo
   });
   await putDeployment(deployment);
   await setActiveDeploymentId(deployment.deploymentId);
-  await putPolicySnapshot(result.snapshot, await sha256Hex(result.snapshot.verifierScriptPubkey), deployment.registryRepository);
+  await putPolicySnapshot(result.snapshot, await sha256Hex(result.snapshot.verifierScriptPubkey));
   return deployment;
 }
 
 export async function attachIssuerControl(deployment: Deployment) {
   const selected = localDeploymentSchema.parse(deployment);
   const signer = signerSnapshot();
-  if (!signer.connected || !signer.fingerprint || !signer.profileId) throw new Error("Connect the DAMP signer first.");
+  if (!signer.connected || !signer.fingerprint || !signer.profileId) throw new Error("Open a wallet first.");
   if (signer.network !== selected.network) {
     throw new Error(`Reconnect the DAMP signer for ${selected.network}.`);
   }
@@ -138,10 +152,10 @@ export async function attachIssuerControl(deployment: Deployment) {
   const issuer = await deriveDampKey(selected.deploymentSalt, "issuer", selected.network);
   const current = signerSnapshot();
   if (signerSessionRevision() !== revision || current.profileId !== signer.profileId) {
-    throw new Error("The active signer profile changed while attaching issuer control. Try again.");
+    throw new Error("The active wallet changed while attaching issuer control. Try again.");
   }
   if (issuer.publicKey !== selected.issuerPublicKey) {
-    throw new Error("Connected signer does not control this deployment's issuer key.");
+    throw new Error("This wallet does not hold this deployment's issuer key.");
   }
   const attached = localDeploymentSchema.parse({
     ...selected,

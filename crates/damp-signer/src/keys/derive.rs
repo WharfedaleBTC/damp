@@ -1,15 +1,14 @@
 use anyhow::Context;
 use elements::bitcoin::bip32::{ChildNumber, DerivationPath};
+use elements::bitcoin::bip32::{Xpriv, Xpub};
 use elements::secp256k1_zkp::{Keypair, SecretKey, XOnlyPublicKey};
-use elements_miniscript::bitcoin::bip32::Xpriv;
-use lwk_common::Signer as _;
-use lwk_signer::SwSigner;
 use sha2::{Digest, Sha256};
 
 use super::{KeyIndex, KeyRole, WalletBranch};
 use crate::SIGNER_SDK_VERSION;
 use crate::keys::info::DerivedWalletAddress;
 use crate::network::DeploymentNetwork;
+use crate::seed::Seed;
 
 pub(crate) fn derive_key_index(
     deployment_salt: &damp_core::registry::DeploymentSalt,
@@ -36,8 +35,9 @@ fn path(purpose: u32, branch: u32, index: KeyIndex) -> DerivationPath {
     ])
 }
 
+/// BIP86, as the Wharfedale wallets: `m/86'/1'/0'/0/0` is the Wharfedale web wallet's key.
 pub(crate) fn wallet_path(branch: WalletBranch, index: KeyIndex) -> DerivationPath {
-    path(84, branch.get(), index)
+    path(86, branch.get(), index)
 }
 
 pub(crate) struct ProtectedXpriv(Xpriv);
@@ -60,10 +60,7 @@ impl Drop for ProtectedXpriv {
     }
 }
 
-pub(crate) fn derive_path(
-    signer: &SwSigner,
-    path: &DerivationPath,
-) -> anyhow::Result<ProtectedXpriv> {
+pub(crate) fn derive_path(signer: &Seed, path: &DerivationPath) -> anyhow::Result<ProtectedXpriv> {
     signer
         .derive_xprv(path)
         .map(ProtectedXpriv)
@@ -71,7 +68,7 @@ pub(crate) fn derive_path(
 }
 
 pub(crate) fn derive_xprv(
-    signer: &SwSigner,
+    signer: &Seed,
     role: KeyRole,
     index: KeyIndex,
 ) -> anyhow::Result<(DerivationPath, ProtectedXpriv)> {
@@ -85,14 +82,24 @@ pub(crate) fn xonly_from_xprv(xprv: &ProtectedXpriv) -> XOnlyPublicKey {
     keypair.x_only_public_key().0
 }
 
-pub(crate) fn signer_descriptor(signer: &SwSigner) -> anyhow::Result<String> {
-    signer
-        .wpkh_slip77_descriptor()
-        .map_err(|error| anyhow::anyhow!("could not create LWK descriptor: {error}"))
+/// The wallet's output descriptor (informational): `tr([fingerprint/86'/1'/0']xpub/<0;1>/*)`.
+/// It covers the ordinary wallet subtree only, never the DAMP key subtree (`m/87'`).
+pub(crate) fn signer_descriptor(signer: &Seed) -> anyhow::Result<String> {
+    let account: DerivationPath = "m/86'/1'/0'".parse().expect("static path");
+    let xprv = ProtectedXpriv(
+        signer
+            .derive_xprv(&account)
+            .context("could not derive the wallet account")?,
+    );
+    let xpub = Xpub::from_priv(elements::secp256k1_zkp::SECP256K1, &xprv.0);
+    Ok(format!(
+        "tr([{}/86'/1'/0']{xpub}/<0;1>/*)",
+        signer.fingerprint()
+    ))
 }
 
 pub(crate) fn derive_wallet_address(
-    signer: &SwSigner,
+    signer: &Seed,
     network: DeploymentNetwork,
     branch: WalletBranch,
     index: KeyIndex,

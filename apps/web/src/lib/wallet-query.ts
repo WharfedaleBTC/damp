@@ -1,48 +1,45 @@
 import { useQuery } from "@tanstack/react-query";
+import { useSyncExternalStore } from "react";
 
-import { markSignerWalletReady, type SignerNetwork } from "./damp-signer";
-import { userFacingError, type Deployment } from "./domain";
-import {
-  loadWalletSyncSnapshot,
-  synchronizeBaseWallet,
-  synchronizeDeploymentWallet,
-  type WalletSyncSnapshot,
-} from "./wallet-sync";
+import { markSignerWalletReady, signerSnapshot, subscribeSigner, type SignerNetwork } from "./damp-signer";
+import { userFacingError } from "./domain";
+import { useDeployments } from "./deployments";
+import { loadWalletSyncSnapshot, synchronizeWallet, type WalletSyncSnapshot } from "./wallet-sync";
+
+/** The wallet refreshes every few seconds, like the Wharfedale web wallet. */
+export const walletRefreshMs = 3_000;
 
 export const walletSyncQueryKeys = {
   all: ["wallet-sync"] as const,
   wallet: (profileId: string, network: SignerNetwork) => ["wallet-sync", profileId, network] as const,
-  snapshot: (profileId: string, network: SignerNetwork, scope: string) => ["wallet-sync", profileId, network, scope] as const,
-  persisted: (profileId: string, network: SignerNetwork, scope: string) => ["wallet-sync-persisted", profileId, network, scope] as const,
+  persisted: (profileId: string, network: SignerNetwork) => ["wallet-sync-persisted", profileId, network] as const,
 };
 
 export type WalletSyncResult = { snapshot: WalletSyncSnapshot; syncError?: string };
 
 export type WalletSyncPresentation = {
-  state: "disconnected" | "loading" | "syncing" | "synced" | "stale" | "error";
+  state: "disconnected" | "loading" | "synced" | "stale" | "error";
   hasSnapshot: boolean;
   message?: string;
 };
 
 export function shouldShowPolicyBalanceChecking(input: {
   signerConnected: boolean;
-  signerMatchesDeployment: boolean;
   deploymentPublished: boolean;
   policyPending: boolean;
   hasPolicy: boolean;
 }) {
   return input.signerConnected
-    && input.signerMatchesDeployment
     && input.deploymentPublished
     && input.policyPending
     && !input.hasPolicy;
 }
 
+/** Background refreshes keep the last snapshot on screen: only the first load shows progress. */
 export function walletSyncPresentation(input: {
   connected: boolean;
   snapshot?: WalletSyncSnapshot;
   pending?: boolean;
-  fetching?: boolean;
   error?: unknown;
   syncError?: string;
 }): WalletSyncPresentation {
@@ -50,114 +47,51 @@ export function walletSyncPresentation(input: {
   const hasSnapshot = Boolean(input.snapshot);
   const message = input.syncError
     ?? (input.error instanceof Error ? input.error.message : input.error ? String(input.error) : undefined);
-  if (message) {
-    return { state: hasSnapshot ? "stale" : "error", hasSnapshot, message };
-  }
-  if (!hasSnapshot && (input.pending || input.fetching)) return { state: "loading", hasSnapshot: false };
-  if (!hasSnapshot) {
-    return {
-      state: "error",
-      hasSnapshot: false,
-      message: "Wallet synchronization did not produce a verified snapshot.",
-    };
-  }
-  if (input.fetching) return { state: "syncing", hasSnapshot: true };
+  if (message) return { state: hasSnapshot ? "stale" : "error", hasSnapshot, message };
+  if (!hasSnapshot && input.pending) return { state: "loading", hasSnapshot: false };
+  if (!hasSnapshot) return { state: "error", hasSnapshot: false, message: "Wallet synchronization returned no snapshot." };
   return { state: "synced", hasSnapshot: true };
 }
 
-export function useDeploymentWalletSync(deployment: Deployment | null | undefined, profileId?: string) {
-  const enabled = Boolean(deployment && profileId);
-  const network = deployment?.network ?? "liquid-testnet";
-  const scope = deployment?.deploymentId ?? "none";
+/**
+ * The active wallet's coins: its WBTC key and its holder covenant in every imported deployment.
+ * The deployment set is part of the key, so importing or creating one resynchronizes at once.
+ */
+export function useWalletSync() {
+  const signer = useSyncExternalStore(subscribeSigner, signerSnapshot, signerSnapshot);
+  const deployments = useDeployments();
+  const profileId = signer.connected ? signer.profileId : undefined;
+  const network = signer.network;
+  const enabled = Boolean(profileId && network);
+  const deploymentIds = (deployments.data ?? []).map((deployment) => deployment.deploymentId).sort().join(",");
   const persisted = useQuery({
-    queryKey: walletSyncQueryKeys.persisted(profileId ?? "disconnected", network, scope),
+    queryKey: walletSyncQueryKeys.persisted(profileId ?? "none", network ?? "none"),
     enabled,
-    // React Query reserves `undefined` for a missing query result. IndexedDB
-    // legitimately returns no snapshot on a first connection, so represent the
-    // cache miss as null and let the live synchronization start normally.
-    queryFn: async () => (await loadWalletSyncSnapshot(profileId!, network, scope)) ?? null,
+    // React Query reserves `undefined` for a missing result: a first visit has no snapshot yet.
+    queryFn: async () => (await loadWalletSyncSnapshot(profileId!, network!)) ?? null,
     staleTime: Number.POSITIVE_INFINITY,
   });
   return useQuery({
-    queryKey: walletSyncQueryKeys.snapshot(profileId ?? "disconnected", network, scope),
-    enabled: enabled && persisted.isFetched,
-    queryFn: ({ signal }) => refreshDeploymentWallet(deployment!, profileId!, signal),
-    placeholderData: persisted.data ? { snapshot: persisted.data } : undefined,
-    refetchInterval: refetchInterval,
+    queryKey: [...walletSyncQueryKeys.wallet(profileId ?? "none", network ?? "none"), deploymentIds],
+    enabled: enabled && persisted.isFetched && !deployments.isPending,
+    queryFn: ({ signal }) => refreshWallet(profileId!, network!, signal),
+    placeholderData: (previous) => previous ?? (persisted.data ? { snapshot: persisted.data } : undefined),
+    refetchInterval: walletRefreshMs,
+    refetchIntervalInBackground: false,
     refetchOnWindowFocus: true,
   });
 }
 
-export function useBaseWalletSync(input: {
-  profileId?: string;
-  network?: SignerNetwork;
-  enabled?: boolean;
-}) {
-  const enabled = Boolean(input.enabled !== false && input.profileId && input.network);
-  const profileId = input.profileId ?? "disconnected";
-  const network = input.network ?? "liquid-testnet";
-  const persisted = useQuery({
-    queryKey: walletSyncQueryKeys.persisted(profileId, network, "base"),
-    enabled,
-    queryFn: async () => (await loadWalletSyncSnapshot(profileId, network, "base")) ?? null,
-    staleTime: Number.POSITIVE_INFINITY,
-  });
-  return useQuery({
-    queryKey: walletSyncQueryKeys.snapshot(profileId, network, "base"),
-    enabled: enabled && persisted.isFetched,
-    queryFn: ({ signal }) => refreshBaseWallet({
-      profileId,
-      network,
-    }, signal),
-    placeholderData: persisted.data ? { snapshot: persisted.data } : undefined,
-    refetchInterval: refetchInterval,
-    refetchOnWindowFocus: true,
-  });
-}
-
-export async function refreshDeploymentWallet(
-  deployment: Deployment,
-  profileId: string,
-  signal?: AbortSignal,
-): Promise<WalletSyncResult> {
-  const previous = await loadWalletSyncSnapshot(profileId, deployment.network, deployment.deploymentId);
-  return refreshWallet(
-    () => synchronizeDeploymentWallet(deployment, profileId, { signal }),
-    previous, profileId, deployment.network,
-  );
-}
-
-export async function refreshBaseWallet(input: {
-  profileId: string;
-  network: SignerNetwork;
-}, signal?: AbortSignal): Promise<WalletSyncResult> {
-  const previous = await loadWalletSyncSnapshot(input.profileId, input.network, "base");
-  return refreshWallet(
-    () => synchronizeBaseWallet({ ...input, signal }),
-    previous, input.profileId, input.network,
-  );
-}
-
-/** A failed refresh may display the prior snapshot; cancellation must still propagate. */
-async function refreshWallet(
-  synchronize: () => Promise<WalletSyncSnapshot>,
-  previous: WalletSyncSnapshot | undefined,
-  profileId: string,
-  network: SignerNetwork,
-): Promise<WalletSyncResult> {
+/** A failed refresh keeps showing the prior snapshot; cancellation still propagates. */
+export async function refreshWallet(profileId: string, network: SignerNetwork, signal?: AbortSignal): Promise<WalletSyncResult> {
   try {
-    const snapshot = await synchronize();
+    const snapshot = await synchronizeWallet({ profileId, network, signal });
     markSignerWalletReady(profileId, network);
     return { snapshot };
   } catch (error) {
-    if (error instanceof DOMException && error.name === "AbortError") throw error;
     if (error instanceof Error && error.name === "AbortError") throw error;
+    const previous = await loadWalletSyncSnapshot(profileId, network);
     if (!previous) throw error;
     return { snapshot: previous, syncError: userFacingError(error) };
   }
-}
-
-function refetchInterval(query: { state: { data?: WalletSyncResult } }) {
-  const pending = query.state.data?.snapshot.utxos.some((utxo) => utxo.status === "unconfirmed");
-  return pending ? 10_000 : 60_000;
 }

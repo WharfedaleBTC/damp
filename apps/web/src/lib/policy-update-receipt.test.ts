@@ -32,7 +32,7 @@ describe("policy update receipt", () => {
     const removed = `${"cc".repeat(32)}:2`;
     const receipt = createPolicyUpdateReceipt({
       deployment,
-      signerProfileId: `liquid-testnet:${"dd".repeat(32)}`,
+      signerProfileId: `wharfedale/0202020202020202020202020202020202020202020202020202020202020202:${"dd".repeat(32)}`,
       txid: "ee".repeat(32),
       successorSequence: 2,
       added: [added],

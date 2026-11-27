@@ -1,5 +1,5 @@
 use damp_core::ledger::{AssetId, ConsensusTxid, Outpoint, Txid};
-use elements::{Script, hashes::Hash as _};
+use elements::Script;
 use serde::{Deserialize, Serialize};
 
 use super::{TransactionRecord, wire};
@@ -62,8 +62,7 @@ pub(crate) fn inspect(record: &TransactionRecord) -> PublicTransaction {
                     asset: crate::utxo::public_asset_id(asset),
                     token: crate::utxo::public_asset_id(token),
                     amount: input.asset_issuance.amount.explicit(),
-                    reissuance: input.asset_issuance.asset_blinding_nonce
-                        != elements::secp256k1_zkp::ZERO_TWEAK,
+                    reissuance: !input.asset_issuance.asset_blinding_nonce.is_null(),
                 })
             } else {
                 None
@@ -74,7 +73,7 @@ pub(crate) fn inspect(record: &TransactionRecord) -> PublicTransaction {
                     input.previous_output.vout,
                 ),
                 issuance,
-                leaf: input.witness.script_witness.get(2).cloned(),
+                leaf: input.witness.script_witness.get(2).map(<[u8]>::to_vec),
             }
         })
         .collect();

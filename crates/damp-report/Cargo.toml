@@ -25,6 +25,9 @@ rustix = { version = "1.1", features = ["process"] }
 num-bigint = "0.4"
 
 [dev-dependencies]
+# The end-to-end test (tests/wharfedale_e2e.rs, `make e2e`): the running network's client and
+# its faucet key.
+wharfedale-sdk = { path = "../../../wharfedale-sdk-rs" }
 tempfile = "=3.25.0"
-elements = { version = "0.25.3", features = ["serde"] }
+elements = { version = "0.27.0", features = ["serde"] }
 rusqlite = { version = "0.32.1", features = ["bundled"] }

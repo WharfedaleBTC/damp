@@ -41,7 +41,7 @@ fn wallet_coordinates_are_required_and_bounded() {
     }
     let address = execute_native(
         MNEMONIC,
-        DeploymentNetwork::ElementsRegtest,
+        DeploymentNetwork::wharfedale([2; 32]),
         "wallet-address",
         json!({"branch":1,"index":2147483647u32}),
     )
@@ -54,7 +54,7 @@ fn wallet_coordinates_are_required_and_bounded() {
 fn request_rejection_precedes_signer_construction() {
     let error = execute_native(
         "not a mnemonic",
-        DeploymentNetwork::ElementsRegtest,
+        DeploymentNetwork::wharfedale([2; 32]),
         "wallet-address",
         json!({}),
     )
@@ -68,13 +68,15 @@ fn request_rejection_precedes_signer_construction() {
 
 #[test]
 fn signer_debug_does_not_expose_mnemonic_or_secret_state() {
-    let signer = Signer::new(MNEMONIC, DeploymentNetwork::ElementsRegtest).unwrap();
+    let network = DeploymentNetwork::wharfedale([2; 32]);
+    let signer = Signer::new(MNEMONIC, network).unwrap();
     assert_eq!(
         format!("{signer:?}"),
-        "Signer { network: ElementsRegtest, .. }"
+        format!("Signer {{ network: {network:?}, .. }}")
     );
+    assert!(!format!("{signer:?}").contains("abandon"));
     assert!(matches!(
-        Signer::new("secret invalid words", DeploymentNetwork::ElementsRegtest),
+        Signer::new("secret invalid words", network),
         Err(Error::Mnemonic)
     ));
 }

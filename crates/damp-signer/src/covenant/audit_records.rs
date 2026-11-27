@@ -4,14 +4,10 @@ use anyhow::Context;
 use damp_core::native_audit::{
     AUXILIARY_BYTES, AuditOpening, AuditOutput, AuditStatement, NativeAuditProof,
 };
-use elements::{
-    hashes::{Hash, sha256},
-    pset::PartiallySignedTransaction,
-};
+use elements::{hashes::sha256, pset::PartiallySignedTransaction};
 use simplicityhl::{
-    ResolvedType, Value, WitnessValues,
+    ResolvedType, TemplateProgramWitness, Value, WitnessNameToValueMap, WitnessValues,
     num::U256,
-    str::WitnessName,
     types::TypeConstructible,
     value::{UIntValue, ValueConstructible},
 };
@@ -96,7 +92,7 @@ pub fn transfer_witness(
             .value_rangeproof
             .as_ref()
             .context("missing range proof")?
-            .serialize();
+            .to_vec();
         anyhow::ensure!(
             range.len() == 5070 && range[..10] == [0x60, 0x3e, 0, 0, 0, 0, 0, 0, 0, 1],
             "native range proof must use the fixed63bit interval"
@@ -114,10 +110,10 @@ pub fn transfer_witness(
     records.extend((count..10).map(|_| Value::none(record_type.clone())));
     let mut map: HashMap<_, _> = base.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
     map.insert(
-        WitnessName::from_str_unchecked("AUDIT_RECORDS"),
+        TemplateProgramWitness::witness_from_str("AUDIT_RECORDS"),
         Value::array(records, ResolvedType::option(record_type)),
     );
-    Ok(map.into())
+    Ok(WitnessValues::from_map(map))
 }
 
 fn record_value(
@@ -191,7 +187,7 @@ mod tests {
                 verifier_asset: anchor_asset,
                 verifier_asset_amount: 1,
                 issuer: owner,
-                network: DeploymentNetwork::ElementsRegtest,
+                network: DeploymentNetwork::wharfedale([2; 32]),
             },
             damp_core::native_audit::AuditDomain::new(
                 damp_core::registry::DeploymentSalt::try_from([42; 32])?,
@@ -333,7 +329,8 @@ mod tests {
                         ("TRANSFER_OWNER", word([1; 32])),
                         (
                             "INPUT_POLICY_PROOFS",
-                            empty[&WitnessName::from_str_unchecked("INPUT_POLICY_PROOFS")].clone(),
+                            empty[&TemplateProgramWitness::witness_from_str("INPUT_POLICY_PROOFS")]
+                                .clone(),
                         ),
                         (
                             "BUDGET_PADDING",
@@ -347,12 +344,12 @@ mod tests {
                             .iter()
                             .map(|(name, value)| (name.clone(), value.clone()))
                             .collect();
-                        invalid.insert(WitnessName::from_str_unchecked(name), value);
+                        invalid.insert(TemplateProgramWitness::witness_from_str(name), value);
                         assert!(
                             anchor
                                 .finalize(
                                     &pset,
-                                    &invalid.into(),
+                                    &WitnessValues::from_map(invalid),
                                     0,
                                     AnchorBranch::Verifier,
                                     protocol.config().network
@@ -366,7 +363,7 @@ mod tests {
                     "native depth={depth:?} regulated outputs={count} confidential fee={confidential_fee} anchor stack bytes={}",
                     elements::encode::serialize(&stack).len()
                 );
-                pset.inputs_mut()[0].final_script_witness = Some(stack);
+                pset.inputs_mut()[0].final_script_witness = Some(stack.into());
                 for index in 1..=count {
                     let user = protocol.user_program(owner)?;
                     let env = user.environment(&pset, index, protocol.config().network)?;
@@ -381,8 +378,11 @@ mod tests {
                         );
                         assert!(protocol.finalize_user(&pset, owner, wrong, index).is_err());
                     }
-                    pset.inputs_mut()[index].final_script_witness =
-                        Some(protocol.finalize_user(&pset, owner, signature, index)?);
+                    pset.inputs_mut()[index].final_script_witness = Some(
+                        protocol
+                            .finalize_user(&pset, owner, signature, index)?
+                            .into(),
+                    );
                 }
                 let tx = pset.extract_tx()?;
                 let spent = pset

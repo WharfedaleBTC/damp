@@ -33,7 +33,7 @@ pub struct DerivedWalletAddress {
     pub script_pubkey: String,
 }
 
-/// Wallet metadata. The descriptor includes private blinding material.
+/// Wallet metadata. The descriptor carries the wallet account xpub, so `Debug` redacts it.
 #[derive(Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SignerInfo {

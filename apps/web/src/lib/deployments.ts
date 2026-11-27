@@ -2,8 +2,9 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 
 import { validateDeployment } from "./damp-signer";
 import { publicManifest, type Deployment } from "./domain";
-import { canonicalRegistryContent, fetchCanonicalDeploymentCatalog, type CanonicalDeployment } from "./github";
+import { canonicalRegistryContent, fetchCanonicalDeploymentCatalog, type CanonicalDeployment } from "./registry";
 import { getActiveDeploymentId, listDeployments, setActiveDeploymentId } from "./store";
+import { configuredNetwork } from "./runtime-config";
 
 export const deploymentQueryKeys = {
   all: ["deployments"] as const,
@@ -34,7 +35,6 @@ export function deploymentImportState(
 
 export type DeploymentStateDependencies = {
   catalog: () => Promise<CanonicalDeployment[]>;
-  customCatalog: (repository: string) => Promise<CanonicalDeployment[]>;
   local: () => Promise<Deployment[]>;
   activeId: () => Promise<string | null>;
   select: (deploymentId: string) => Promise<void>;
@@ -42,8 +42,7 @@ export type DeploymentStateDependencies = {
 };
 
 const defaultDependencies: DeploymentStateDependencies = {
-  catalog: fetchCanonicalDeploymentCatalog,
-  customCatalog: (repository) => fetchCanonicalDeploymentCatalog(fetch, repository),
+  catalog: () => fetchCanonicalDeploymentCatalog(),
   local: listDeployments,
   activeId: getActiveDeploymentId,
   select: setActiveDeploymentId,
@@ -51,49 +50,34 @@ const defaultDependencies: DeploymentStateDependencies = {
 };
 
 /**
- * Reconcile persisted working state against the canonical registry catalog.
- * Published records absent from (or byte-different to) the default branch are
+ * Reconcile persisted working state against the registry catalog.
+ * Published records absent from (or byte-different to) the registry are
  * stale caches and never remain selectable. Local/pending issuer work remains
- * available until it is published.
+ * available until it is published. Records of another chain are never shown.
  */
 export async function loadDeploymentState(
   dependencies: Partial<DeploymentStateDependencies> = {},
 ): Promise<DeploymentState> {
   const deps = { ...defaultDependencies, ...dependencies };
-  const [catalog, local, storedActiveId] = await Promise.all([
+  const [catalog, stored, storedActiveId] = await Promise.all([
     deps.catalog(),
     deps.local(),
     deps.activeId(),
   ]);
-  const customCatalogs = new Map<string, Map<string, CanonicalDeployment>>();
-  for (const repository of [...new Set(local.flatMap((deployment) => deployment.registryRepository ? [deployment.registryRepository] : []))].sort()) {
-    const entries = await deps.customCatalog(repository);
-    const byId = new Map<string, CanonicalDeployment>();
-    for (const entry of entries) {
-      const derivedId = await deps.validate(entry.manifest);
-      if (derivedId !== entry.deploymentId) throw new Error(`Custom registry filename does not match manifest ${entry.deploymentId}.`);
-      if (byId.has(entry.deploymentId)) throw new Error("Custom registry contains a duplicate deployment ID.");
-      byId.set(entry.deploymentId, entry);
-    }
-    customCatalogs.set(repository, byId);
-  }
+  const network = configuredNetwork();
+  const local = stored.filter((deployment) => deployment.network === network);
   const canonical = new Map<string, CanonicalDeployment>();
   for (const entry of catalog) {
     const derivedId = await deps.validate(entry.manifest);
     if (derivedId !== entry.deploymentId) {
-      throw new Error(`Canonical deployment filename does not match manifest ${entry.deploymentId}.`);
+      throw new Error(`Registry deployment filename does not match manifest ${entry.deploymentId}.`);
     }
-    if (canonical.has(entry.deploymentId)) throw new Error("Canonical deployment catalog contains a duplicate ID.");
+    if (canonical.has(entry.deploymentId)) throw new Error("Registry deployment catalog contains a duplicate ID.");
     canonical.set(entry.deploymentId, entry);
   }
 
   const deployments = local.filter((deployment) => {
     if (deployment.publication !== "published") return true;
-    if (deployment.registryRepository) {
-      const entry = customCatalogs.get(deployment.registryRepository)?.get(deployment.deploymentId);
-      return entry !== undefined
-        && canonicalRegistryContent(publicManifest(deployment)) === canonicalRegistryContent(entry.manifest);
-    }
     const entry = canonical.get(deployment.deploymentId);
     return entry !== undefined
       && canonicalRegistryContent(publicManifest(deployment)) === canonicalRegistryContent(entry.manifest);

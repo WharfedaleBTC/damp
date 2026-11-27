@@ -1,7 +1,7 @@
 use std::{fmt, str::FromStr};
 
 use damp_core::ledger::{ConsensusTxid, Txid};
-use elements::{Transaction, hashes::Hash as _};
+use elements::Transaction;
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, thiserror::Error)]

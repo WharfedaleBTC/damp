@@ -1,6 +1,7 @@
 import { z } from "zod";
 import type { DeploymentManifest } from "./domain";
 import { inspectPublicTransaction } from "./damp-signer";
+import { esploraUrl, networkGenesisHash } from "./runtime-config";
 
 const hash = z.string().regex(/^[0-9a-f]{64}$/);
 const count = z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER);
@@ -18,23 +19,14 @@ const transaction = z.object({
 const allowance = 24 * 1024 * 1024;
 const retry = "Public issuance history is incomplete or changed. Retry discovery after the provider has synced; no credentials were exported.";
 
-export function publicEsploraUrl(value: string): string {
-  let url: URL;
-  try { url = new URL(value.trim()); } catch { throw new Error("Enter the public Esplora API URL for this chain."); }
-  if ((url.protocol !== "https:" && !(url.protocol === "http:" && ["127.0.0.1", "localhost", "[::1]"].includes(url.hostname)))
-      || url.username || url.password || url.search || url.hash)
-    throw new Error("Use HTTPS or loopback HTTP, with no credentials, query or fragment in the Esplora URL.");
-  return url.href.replace(/\/$/, "");
-}
-
 /** Public GETs only. Completeness trusts Esplora inclusion data, with counts and a stable tip checked. */
-export async function discoverIssuerTransactions(deployment: DeploymentManifest, provider: string, options: {
+export async function discoverIssuerTransactions(deployment: DeploymentManifest, provider: string = esploraUrl(), options: {
   signal?: AbortSignal;
   progress?: (message: string) => void;
   request?: typeof fetch;
   inspect?: typeof inspectPublicTransaction;
 } = {}): Promise<string[]> {
-  const base = publicEsploraUrl(provider);
+  const base = provider.trim().replace(/\/+$/, "");
   const request = options.request ?? fetch;
   const inspect = options.inspect ?? inspectPublicTransaction;
   const deadline = AbortSignal.timeout(120_000);
@@ -42,7 +34,7 @@ export async function discoverIssuerTransactions(deployment: DeploymentManifest,
   let received = 0;
   async function read(path: string, limit: number): Promise<string> {
     const response = await request(`${base}${path}`, { method: "GET", credentials: "omit", redirect: "error", cache: "no-store", signal: AbortSignal.any([signal, AbortSignal.timeout(15_000)]) });
-    if (!response.ok || !response.body) throw new Error("Public Esplora is unavailable. Check its URL, browser access and chain synchronization, then retry. Offline export is available below.");
+    if (!response.ok || !response.body) throw new Error("The Wharfedale Esplora API is unavailable. Check the node and its synchronization, then retry. Offline export is available below.");
     const reader = response.body.getReader();
     let bytes = 0;
     const chunks: Uint8Array[] = [];
@@ -64,8 +56,8 @@ export async function discoverIssuerTransactions(deployment: DeploymentManifest,
   try {
     options.progress?.("Checking public provider and issuance history…");
     const genesis = hash.parse(await read("/block-height/0", 128));
-    if (deployment.network === "liquid-testnet" && genesis !== "a771da8e52ee6ad581ed1e9a99825e5b3b7992225534eaa2ae23244fe26ab1c1")
-      throw new Error("The public provider is on a different network. Select the deployment's Liquid testnet provider.");
+    if (genesis !== networkGenesisHash(deployment.network))
+      throw new Error("The Esplora API serves a different chain than this deployment's network.");
     const tip = hash.parse(await read("/blocks/tip/hash", 128));
     const path = `/asset/${deployment.regulatedAsset}`;
     const info = assetInfo.parse(JSON.parse(await read(path, 64 * 1024)));
@@ -111,7 +103,7 @@ export async function discoverIssuerTransactions(deployment: DeploymentManifest,
   } catch (error) {
     if (error instanceof z.ZodError || error instanceof SyntaxError) throw new Error(retry);
     if (error instanceof TypeError || signal.aborted || (error instanceof DOMException && error.name === "TimeoutError"))
-      throw new Error("Public discovery could not finish. Check provider access and browser local-network permission, then retry or use the offline export below.");
+      throw new Error("Public discovery could not finish. Check that the Wharfedale Esplora API is reachable, then retry or use the offline export below.");
     throw error;
   }
 }

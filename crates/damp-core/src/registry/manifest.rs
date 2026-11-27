@@ -122,7 +122,7 @@ impl DeploymentManifest {
         for value in [
             REGISTRY_SCHEMA.to_owned(),
             PROTOCOL_ID.to_owned(),
-            self.network.as_str().to_owned(),
+            self.network.as_string(),
             self.policy_asset.to_string(),
             self.regulated_asset.to_string(),
             self.verifier_asset.to_string(),

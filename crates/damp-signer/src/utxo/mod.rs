@@ -15,5 +15,5 @@ pub(crate) fn asset_id(value: damp_core::ledger::AssetId) -> elements::AssetId {
 }
 
 pub(crate) fn public_asset_id(value: elements::AssetId) -> damp_core::ledger::AssetId {
-    damp_core::ledger::AssetId::from_consensus_byte_array(value.into_inner().to_byte_array())
+    damp_core::ledger::AssetId::from_consensus_byte_array(value.to_byte_array())
 }

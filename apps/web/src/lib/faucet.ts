@@ -1,38 +1,51 @@
+import { z } from "zod";
+
+import { faucetUrl, nativeAsset, requireConfiguredNetwork } from "./runtime-config";
 import type { SignerNetwork } from "./damp-signer";
 
-export const liquidTestnetPolicyAsset =
-  "144c654344aa716d6f3abcc1ca90e5641e4e2a7f633bc09fe3baf64585819a49";
+const faucetResponseSchema = z.object({ txid: z.string().regex(/^[0-9a-f]{64}$/) });
 
-const assetIdPattern = /^[0-9a-f]{64}$/;
-const regtestPolicyAssetKey = "simplicity-damp:regtest-policy-asset:v1";
-
+/** The chain's native (fee) asset, from `/config.json`. */
 export function nativeFeeAssetId(network: SignerNetwork) {
-  if (network === "liquid-testnet") return liquidTestnetPolicyAsset;
-
-  const configured =
-    (import.meta.env.VITE_ELEMENTS_REGTEST_POLICY_ASSET as string | undefined)?.trim() ||
-    readLocalStorage(regtestPolicyAssetKey);
-  if (!configured || !assetIdPattern.test(configured)) {
-    throw new Error(
-      `Configure the Elements regtest native asset as VITE_ELEMENTS_REGTEST_POLICY_ASSET or localStorage["${regtestPolicyAssetKey}"].`,
-    );
-  }
-  return configured;
+  requireConfiguredNetwork(network, "This signer network");
+  return nativeAsset().id;
 }
 
-export function liquidTestnetFaucetUrl(confidentialAddress: string) {
+/** Whether the chain offers a faucet (`faucetUrl` is null when it is disabled). */
+export function faucetAvailable() {
+  return faucetUrl() !== undefined;
+}
+
+export class FaucetError extends Error {
+  constructor(message: string, readonly status?: number) {
+    super(message);
+    this.name = "FaucetError";
+  }
+}
+
+/** POST `{address}` to the Wharfedale web app's faucet; it answers `{txid}`. */
+export async function requestFaucetFunds(confidentialAddress: string, request: typeof fetch = fetch) {
+  const url = faucetUrl();
+  if (!url) throw new FaucetError("This chain has no faucet.");
   const address = confidentialAddress.trim();
-  if (address.length < 20 || /\s/.test(address)) throw new Error("Invalid Liquid testnet funding address.");
-  const url = new URL("https://liquidtestnet.com/faucet");
-  url.searchParams.set("address", address);
-  url.searchParams.set("action", "lbtc");
-  return url.toString();
-}
-
-function readLocalStorage(key: string) {
+  if (address.length < 20 || /\s/.test(address)) throw new FaucetError("Invalid funding address.");
+  let response: Response;
   try {
-    return localStorage.getItem(key)?.trim();
+    response = await request(url, {
+      method: "POST",
+      cache: "no-store",
+      headers: { "Content-Type": "application/json", Accept: "application/json" },
+      body: JSON.stringify({ address }),
+    });
   } catch {
-    return undefined;
+    throw new FaucetError("The faucet is unreachable. Try again later.");
   }
+  if (response.status === 404) throw new FaucetError("The faucet is disabled on this chain.", 404);
+  if (!response.ok) {
+    const detail = (await response.text().catch(() => "")).trim().replace(/[^\x20-\x7e]/g, " ").slice(0, 200);
+    throw new FaucetError(`The faucet request failed (HTTP ${response.status})${detail ? `: ${detail}` : "."}`, response.status);
+  }
+  const parsed = faucetResponseSchema.safeParse(await response.json().catch(() => undefined));
+  if (!parsed.success) throw new FaucetError("The faucet returned an invalid response.");
+  return parsed.data.txid;
 }

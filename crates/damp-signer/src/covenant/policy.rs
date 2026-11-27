@@ -1,6 +1,5 @@
 pub use damp_core::policy::IndexedInputPolicyProof;
 use elements::OutPoint;
-use elements::hashes::Hash as _;
 
 use crate::SIGNER_SDK_VERSION;
 use crate::covenant::program::{Protocol, ProtocolConfig};

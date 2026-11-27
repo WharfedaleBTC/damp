@@ -1,13 +1,9 @@
+use crate::seed::Seed;
 use damp_core::{
     ledger::Outpoint,
     native_audit::{AuditOutput, AuditStatement},
 };
-use elements::{
-    hashes::{Hash, sha256},
-    pset::PartiallySignedTransaction,
-    secp256k1_zkp::SecretKey,
-};
-use lwk_signer::SwSigner;
+use elements::{hashes::sha256, pset::PartiallySignedTransaction, secp256k1_zkp::SecretKey};
 
 use super::{
     AuxiliaryFailure, RecoveredOutput, RecoveryError, RecoveryOutcome, RecoveryRequest,
@@ -19,7 +15,7 @@ use crate::{
 };
 
 pub(crate) fn recover(
-    signer: &SwSigner,
+    signer: &Seed,
     request: &RecoveryRequest,
 ) -> Result<RecoveryResult, RecoveryError> {
     let index = keys::derive_key_index(&request.deployment().deployment_salt(), KeyRole::Audit)
@@ -59,7 +55,7 @@ pub(crate) fn recover_key(
         let range = output
             .witness
             .rangeproof
-            .as_deref()
+            .as_ref()
             .ok_or(RecoveryError::RangeProof(index))?
             .serialize();
         if range.len() != witness::RANGE_HEADER.len() + witness::RANGE_BODY_BYTES

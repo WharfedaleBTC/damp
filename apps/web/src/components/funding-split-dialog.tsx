@@ -6,7 +6,6 @@ import {
   signerSessionRevision,
   signerSnapshot,
   splitFunding,
-  type DerivedWalletAddress,
   type Utxo,
   type SplitFundingResult,
   type SignerNetwork,
@@ -17,13 +16,14 @@ import { isRetryableEsploraRequest } from "../lib/esplora";
 import { transactionExplorerUrl } from "../lib/operation-receipt";
 import { setSignerOperationPending } from "../lib/signer-operation-state";
 import { getDraft, putDraft } from "../lib/store";
+import { nativeTicker, networkSchema } from "../lib/runtime-config";
 
 const SPLIT_FEE = 500n;
 
 const receiptSchema = z.object({
   schema: z.literal("simplicity-damp-funding-split-receipt-v1"),
   signerProfileId: z.string(),
-  network: z.enum(["liquid-testnet", "elements-regtest"]),
+  network: networkSchema,
   sourceOutpoint: z.string().regex(/^[0-9a-f]{64}:[0-9]+$/),
   sourceAmount: z.string().regex(/^[1-9][0-9]*$/),
   txid: z.string().regex(/^[0-9a-f]{64}$/),
@@ -52,7 +52,7 @@ export function FundingSplitDialog({
   profileId,
   candidate,
   candidateAmount,
-  destinations,
+  destination,
   snapshotStatuses,
   disabled,
   refreshFunding,
@@ -63,7 +63,8 @@ export function FundingSplitDialog({
   profileId: string;
   candidate?: Utxo;
   candidateAmount?: string;
-  destinations: DerivedWalletAddress[];
+  /** The wallet's one address: both new coins are paid to it. */
+  destination: string;
   snapshotStatuses: Array<{ txid: string; vout: number; status: "confirmed" | "unconfirmed" | "spent" | "orphaned" }>;
   disabled?: boolean;
   refreshFunding: () => Promise<{ confirmed: Utxo[]; pending: number }>;
@@ -78,6 +79,7 @@ export function FundingSplitDialog({
   const triggerRef = useRef<HTMLButtonElement>(null);
   const panelRef = useRef<HTMLDivElement>(null);
   const busy = phase === "signing" || phase === "broadcasting";
+  const ticker = nativeTicker();
   const sourceAmount = BigInt(candidateAmount ?? receipt?.sourceAmount ?? "0");
   const spendable = sourceAmount - SPLIT_FEE;
   const previewAmounts = [spendable / 2n, spendable - spendable / 2n];
@@ -162,7 +164,7 @@ export function FundingSplitDialog({
     if (result.outputs.length !== 2) throw new Error("Signer returned an invalid split output count.");
     const outputTotal = result.outputs.reduce((total, output) => total + BigInt(output.amount), 0n);
     if (outputTotal + BigInt(result.fee) !== sourceAmount) throw new Error("Signer split values do not conserve the reviewed source amount.");
-    if (result.outputs.some((output, index) => output.vout !== index || output.confidentialAddress !== destinations[index]?.confidentialAddress)) {
+    if (result.outputs.some((output, index) => output.vout !== index || output.confidentialAddress !== destination)) {
       throw new Error("Signer returned an unexpected split destination.");
     }
   }
@@ -203,7 +205,7 @@ export function FundingSplitDialog({
     setPhase("signing");
     setError(undefined);
     try {
-      if (!candidate || !candidateAmount || destinations.length !== 2) throw new Error("Refresh the funding wallet before splitting.");
+      if (!candidate || !candidateAmount || !destination) throw new Error("Refresh the wallet before splitting.");
       const revision = signerSessionRevision();
       const refreshed = await refreshFunding();
       if (refreshed.confirmed.length >= 2) { setPhase("obsolete"); guard.current = false; return; }
@@ -221,7 +223,7 @@ export function FundingSplitDialog({
         return;
       }
       if (signerSessionRevision() !== revision || signerSnapshot().profileId !== profileId) {
-        throw new Error("The active signer profile changed while preparing the split. Review again.");
+        throw new Error("The active wallet changed while preparing the split. Review again.");
       }
       const result = await splitFunding({ network, policyAsset, sourceUtxos: refreshed.confirmed, fee: "500" });
       validateResult(result);
@@ -265,7 +267,7 @@ export function FundingSplitDialog({
     await discard();
     setOpen(false);
     triggerRef.current?.focus();
-    onNotice?.("Two confirmed funding outputs are ready. Continue to issuance review.");
+    onNotice?.("Two confirmed coins are ready. Continue to the issuance review.");
   }
 
   const explorer = receipt ? transactionExplorerUrl(network, receipt.txid) : undefined;
@@ -273,27 +275,27 @@ export function FundingSplitDialog({
   const [sourceTxid = "", sourceVout = "0"] = (receipt?.sourceOutpoint ?? (candidate ? `${candidate.txid}:${candidate.vout}` : ":0")).split(":");
   return (
     <div className="funding-split">
-      <div className="funding-split-callout">
-        <div><Fuel size={18} /><span><strong>Required next step: split the single confirmed output</strong><small>Asset issuance cannot continue with one input. Review and broadcast this one-time wallet split to create the two distinct inputs it requires.</small></span></div>
-        <button ref={triggerRef} className="button issuer-primary" type="button" disabled={disabled || !loaded} aria-haspopup="dialog" aria-expanded={open} aria-controls="funding-split-dialog" onClick={() => setOpen(true)}>{receipt ? "View split status" : "Split this output into two"}</button>
+      <div className="notice funding-split-callout">
+        <span><strong>Prepare funding: split your {ticker} into two coins.</strong> Issuance spends two coins; this makes them from your one coin.</span>
+        <button ref={triggerRef} className="button primary button--sm" type="button" disabled={disabled || !loaded} aria-haspopup="dialog" aria-expanded={open} aria-controls="funding-split-dialog" onClick={() => setOpen(true)}><Fuel size={14} aria-hidden="true" /> {receipt ? "View split" : "Split into two coins"}</button>
       </div>
       {open && <div className="dialog-backdrop" onPointerDown={(event) => { if (!busy && event.target === event.currentTarget) { setOpen(false); triggerRef.current?.focus(); } }}>
         <div ref={panelRef} id="funding-split-dialog" className="funding-split-dialog" role="dialog" aria-modal="true" aria-labelledby="funding-split-title" tabIndex={-1}>
-          <div className="dialog-heading"><div><small>Wallet funding</small><h2 id="funding-split-title">Split funding for issuance</h2></div>{!busy && <button className="icon-button" type="button" aria-label="Close split funding" onClick={() => { setOpen(false); triggerRef.current?.focus(); }}><X size={17} /></button>}</div>
-          {phase === "preview" && <><p>Asset issuance derives its asset IDs from two distinct inputs. This wallet-only transaction turns your single confirmed output into two; no second faucet request is needed.</p><div className="review-stack"><div className="review-row"><span>Source output</span><strong>{sourceTxid.slice(0, 10)}…:{sourceVout} · {formatUnits(sourceAmount, 8)} L-BTC ({sourceAmount.toString()} sats)</strong></div><div className="review-row"><span>Network fee</span><strong>0.000005 L-BTC · 500 sats</strong></div><div className="review-row"><span>New output 1</span><strong>{formatUnits(previewAmounts[0], 8)} L-BTC · {previewAmounts[0].toString()} sats</strong></div><div className="review-row"><span>New output 2</span><strong>{formatUnits(previewAmounts[1], 8)} L-BTC · {previewAmounts[1].toString()} sats</strong></div><div className="review-row"><span>Destination</span><strong>Your two derived funding addresses</strong></div></div><p className="split-warning"><strong>Broadcasting is irreversible.</strong> The 500-satoshi fee is spent even if you later abandon issuance.</p></>}
+          <div className="dialog-heading"><div><span className="label label--mark">Prepare funding</span><h2 id="funding-split-title" className="h2">Split your {ticker} into two coins</h2></div>{!busy && <button className="icon-button" type="button" aria-label="Close split funding" onClick={() => { setOpen(false); triggerRef.current?.focus(); }}><X size={17} /></button>}</div>
+          {phase === "preview" && <><p className="hint">One transaction pays your coin back to your own address as two coins. No second faucet request is needed.</p><dl className="dl dl--review"><div><dt>Your coin</dt><dd>{formatUnits(sourceAmount, 8)} {ticker} · <span title={`${sourceTxid}:${sourceVout}`}>{sourceTxid.slice(0, 10)}…:{sourceVout}</span></dd></div><div><dt>New coin 1</dt><dd>{formatUnits(previewAmounts[0], 8)} {ticker}</dd></div><div><dt>New coin 2</dt><dd>{formatUnits(previewAmounts[1], 8)} {ticker}</dd></div><div><dt>Network fee</dt><dd>{formatUnits(SPLIT_FEE, 8)} {ticker} · {SPLIT_FEE.toString()} sats</dd></div><div><dt>To</dt><dd>Your wallet address</dd></div></dl><p className="hint">The fee is spent even if you don't issue afterwards.</p></>}
           {phase === "signing" && <p role="status" aria-live="polite">Signing the reviewed split…</p>}
           {phase === "broadcasting" && <p role="status" aria-live="polite">Broadcasting the signed split…</p>}
-          {phase === "confirming" && <p role="status" aria-live="polite">{network === "liquid-testnet" ? "Waiting for one Liquid confirmation… the two new outputs update automatically." : "Waiting for confirmation. Mine a block on the local Elements node."}</p>}
-          {phase === "done" && <p role="status" aria-live="polite">Two confirmed funding outputs are ready. Continue to issuance review.</p>}
-          {phase === "obsolete" && <p role="status">{error ?? "Funding already has two confirmed outputs. Close this dialog and review the issuance."}</p>}
+          {phase === "confirming" && <p role="status" aria-live="polite">Waiting for a block… the two new coins appear automatically.</p>}
+          {phase === "done" && <p role="status" aria-live="polite">Two confirmed coins are ready. Continue to the issuance review.</p>}
+          {phase === "obsolete" && <p role="status">{error ?? "The wallet already has two confirmed coins. Close this and review the issuance."}</p>}
           {error && phase !== "obsolete" && <p className="field-error" role="alert">{error}</p>}
           {explorer && (phase === "confirming" || phase === "done") && <a className="text-link" href={explorer} target="_blank" rel="noreferrer">View split transaction <ExternalLink size={13} /></a>}
-          <div className="review-buttons">
-            {phase === "preview" && <button className="button issuer-primary" type="button" aria-busy={busy} onClick={() => void signAndBroadcast()}>Sign and broadcast split</button>}
-            {phase === "broadcast-retry" && <><button className="button secondary" type="button" onClick={() => void discard()}>Discard and start over</button><button className="button issuer-primary" type="button" onClick={() => void retryBroadcast()}>Retry broadcast</button></>}
+          <div className="button-row">
+            {phase === "preview" && <button className="button primary" type="button" aria-busy={busy} onClick={() => void signAndBroadcast()}>Sign and split</button>}
+            {phase === "broadcast-retry" && <><button className="button secondary" type="button" onClick={() => void discard()}>Discard and start over</button><button className="button primary" type="button" onClick={() => void retryBroadcast()}>Retry broadcast</button></>}
             {phase === "failed" && <button className="button secondary" type="button" onClick={() => void discard()}>Discard and start over</button>}
-            {phase === "done" && <button className="button issuer-primary" type="button" onClick={() => void complete()}>Continue to issuance review</button>}
-            {phase === "obsolete" && <button className="button issuer-primary" type="button" onClick={() => { setOpen(false); triggerRef.current?.focus(); }}>{error ? "Close and wait" : "Close and review issuance"}</button>}
+            {phase === "done" && <button className="button primary" type="button" onClick={() => void complete()}>Continue to the issuance review</button>}
+            {phase === "obsolete" && <button className="button primary" type="button" onClick={() => { setOpen(false); triggerRef.current?.focus(); }}>{error ? "Close and wait" : "Close and review issuance"}</button>}
           </div>
         </div>
       </div>}

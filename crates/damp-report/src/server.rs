@@ -310,7 +310,7 @@ async fn handle(State(s): State<Arc<Service>>, req: Request) -> Response {
                 .progress
                 .clone()
         });
-        return s.reply(StatusCode::OK,json!({"service":"damp-report","authenticated":true,"credentialsValidated":true,"deploymentId":s.credentials.deployment.deployment_id(),"network":s.credentials.deployment.network().as_str(),"reportReady":false,"progress":progress,"next":"Start a report to check provider sync, index history and verify the confirmed snapshot. Only its signed result establishes report completeness."}),allowed_origin);
+        return s.reply(StatusCode::OK,json!({"service":"damp-report","authenticated":true,"credentialsValidated":true,"deploymentId":s.credentials.deployment.deployment_id(),"network":s.credentials.deployment.network().as_string(),"reportReady":false,"progress":progress,"next":"Start a report to check provider sync, index history and verify the confirmed snapshot. Only its signed result establishes report completeness."}),allowed_origin);
     }
     if req.uri().path() != "/report" {
         return s.reply(

@@ -1,6 +1,5 @@
 use anyhow::Context;
 use elements::confidential::{Asset, AssetBlindingFactor, Nonce, Value, ValueBlindingFactor};
-use elements::hashes::Hash as _;
 use elements::{AssetId, Script, TxOut, TxOutSecrets, TxOutWitness};
 use simplicity_damp_signer::{
     Signer,
@@ -13,7 +12,7 @@ pub const MNEMONIC: &str =
     "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about";
 
 pub fn public_asset(value: AssetId) -> damp_core::ledger::AssetId {
-    let mut bytes = value.into_inner().to_byte_array();
+    let mut bytes = value.to_byte_array();
     bytes.reverse();
     bytes.into()
 }

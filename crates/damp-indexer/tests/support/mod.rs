@@ -1,6 +1,6 @@
 #![allow(dead_code)]
 use damp_indexer::{BlockHash, Error, Provider, Result, Scope, Snapshot, TransactionRecord, Txid};
-use elements::{LockTime, OutPoint, Script, Transaction, TxIn, TxOut, hashes::Hash as _};
+use elements::{LockTime, OutPoint, Script, Transaction, TxIn, TxOut};
 use std::collections::HashMap;
 
 pub fn record(number: u32, previous: Option<&TransactionRecord>) -> TransactionRecord {
@@ -85,7 +85,7 @@ impl Provider for Chain {
     }
     fn previous_block(&mut self, hash: BlockHash) -> Result<Option<BlockHash>> {
         if self.discontinuous {
-            return Ok(Some(BlockHash::all_zeros()));
+            return Ok(Some(BlockHash::from_byte_array([0; 32])));
         }
         let h = self
             .hashes
@@ -122,7 +122,7 @@ impl Provider for Chain {
 }
 pub fn scope() -> Scope {
     serde_json::from_value(
-        serde_json::json!({"deploymentId":"fixture","network":"elements-regtest",
+        serde_json::json!({"deploymentId":"fixture","network":format!("wharfedale/{}", "00".repeat(32)),
         "genesis":"00".repeat(32),"provider":"fixture://chain","decoder":"native-test"}),
     )
     .unwrap()

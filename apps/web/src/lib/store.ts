@@ -2,8 +2,8 @@ import { openDB } from "idb";
 
 import type { Deployment, PolicySnapshot } from "./domain";
 
-// A fresh namespace has one schema. Older browser databases remain untouched.
-const database = openDB("simplicity-damp", 1, {
+// A fresh namespace has one schema. Databases of the Liquid-era app remain untouched.
+const database = openDB("simplicity-damp-wharfedale", 1, {
   upgrade(db) {
     db.createObjectStore("deployments", { keyPath: "deploymentId" });
     db.createObjectStore("settings");
@@ -27,6 +27,13 @@ export async function putDeployment(deployment: Deployment) {
   if (!active) await setActiveDeploymentId(deployment.deploymentId);
 }
 
+/** Forgets a deployment in this browser. Coins stay on chain; importing it again shows them. */
+export async function deleteDeployment(deploymentId: string) {
+  const db = await database;
+  await db.delete("deployments", deploymentId);
+  if (await getActiveDeploymentId() === deploymentId) await db.delete("settings", "activeDeploymentId");
+}
+
 export async function getActiveDeploymentId(): Promise<string | null> {
   const deploymentId = await (await database).get("settings", "activeDeploymentId");
   return deploymentId ?? null;
@@ -37,23 +44,22 @@ export async function setActiveDeploymentId(deploymentId: string) {
   await (await database).put("settings", deploymentId, "activeDeploymentId");
 }
 
-export function snapshotKey(deploymentId: string, verifierScriptHash: string, registryRepository?: string) {
-  return `${deploymentId}:${registryRepository ?? "official"}:${verifierScriptHash}`;
+export function snapshotKey(deploymentId: string, verifierScriptHash: string) {
+  return `${deploymentId}:${verifierScriptHash}`;
 }
 
 export async function getPolicySnapshot(
   deploymentId: string,
   verifierScriptHash: string,
-  registryRepository?: string,
 ): Promise<PolicySnapshot | undefined> {
-  return (await database).get("snapshots", snapshotKey(deploymentId, verifierScriptHash, registryRepository));
+  return (await database).get("snapshots", snapshotKey(deploymentId, verifierScriptHash));
 }
 
-export async function putPolicySnapshot(snapshot: PolicySnapshot, verifierScriptHash: string, registryRepository?: string) {
+export async function putPolicySnapshot(snapshot: PolicySnapshot, verifierScriptHash: string) {
   return (await database).put(
     "snapshots",
     snapshot,
-    snapshotKey(snapshot.deploymentId, verifierScriptHash, registryRepository),
+    snapshotKey(snapshot.deploymentId, verifierScriptHash),
   );
 }
 

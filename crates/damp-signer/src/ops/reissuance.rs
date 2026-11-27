@@ -2,7 +2,7 @@ use anyhow::Context;
 use damp_core::registry::SupplyMode;
 use elements::Script;
 use elements::bitcoin::PublicKey as BitcoinPublicKey;
-use elements::hashes::{Hash as _, sha256};
+use elements::issuance::{AssetBlindingNonce, AssetEntropy};
 use elements::pset::{Output, PartiallySignedTransaction};
 use elements::secp256k1_zkp::{Keypair, Message};
 
@@ -17,14 +17,14 @@ use crate::ops::request::ReissuanceRequest;
 use crate::ops::review::OperationReview;
 use crate::ops::review::SignedOperation;
 use crate::ops::transfer::finish;
+use crate::seed::Seed;
 use crate::transaction::{
     add_validated_input, add_wallet_metadata, decode_confidential_wallet_utxo, decode_utxo,
-    finalize_lwk_wallet_inputs, select_fee_funding, set_lwk_genesis_hash, wallet_address,
+    finalize_wallet_inputs, select_fee_funding, wallet_address,
 };
-use lwk_signer::SwSigner;
 
 pub fn reissue(
-    signer: &SwSigner,
+    signer: &Seed,
     network: DeploymentNetwork,
     request: ReissuanceRequest,
 ) -> anyhow::Result<SignedOperation> {
@@ -60,6 +60,7 @@ pub fn reissue(
         &request.recipient_address,
     )?;
     let amount = request.amount.get();
+    crate::transaction::ensure_issuance_amount(amount)?;
     let own = receive::derive_holder_address(signer, network, &request.deployment)?;
     anyhow::ensure!(
         request.recipient_address == own.confidential_address,
@@ -74,7 +75,7 @@ pub fn reissue(
         anyhow::bail!("fixed supply cannot be reissued");
     };
     let token_asset = crate::utxo::asset_id(token);
-    let entropy = sha256::Midstate::from_byte_array(entropy.to_consensus_byte_array());
+    let entropy = AssetEntropy::from_byte_array(entropy.to_consensus_byte_array());
     let verifier = decode_utxo(signer, &request.verifier_utxo, verifier_asset)?;
     anyhow::ensure!(
         verifier.opening().value == 1,
@@ -128,7 +129,6 @@ pub fn reissue(
     let token_address = wallet_address(signer, request.deployment.network(), token_locator)?;
 
     let mut pset = PartiallySignedTransaction::new_v2();
-    set_lwk_genesis_hash(&mut pset, &request.deployment)?;
     add_validated_input(&mut pset, &verifier);
     add_validated_input(&mut pset, &token);
     for utxo in &selected_fees {
@@ -137,8 +137,10 @@ pub fn reissue(
     {
         let input = &mut pset.inputs_mut()[1];
         input.issuance_value_amount = Some(amount);
-        input.issuance_blinding_nonce = Some(token.opening().asset_bf.into_inner());
-        input.issuance_asset_entropy = Some(entropy.to_byte_array());
+        input.issuance_blinding_nonce = Some(AssetBlindingNonce::from_blinding_factor(
+            token.opening().asset_bf,
+        ));
+        input.issuance_asset_entropy = Some(entropy);
         input.blinded_issuance = Some(0);
         let (issued, returned_token) = input.issuance_ids();
         anyhow::ensure!(
@@ -247,13 +249,17 @@ pub fn reissue(
         &issuer_xprv.secret_key(),
     );
     let signature = elements::secp256k1_zkp::SECP256K1.sign_schnorr(&message, &issuer_keypair);
-    pset.inputs_mut()[0].final_script_witness = Some(anchor.finalize(
-        &pset,
-        &Protocol::governance_witness(signature),
-        0,
-        AnchorBranch::Governance,
-        protocol.config().network,
-    )?);
+    pset.inputs_mut()[0].final_script_witness = Some(
+        anchor
+            .finalize(
+                &pset,
+                &Protocol::governance_witness(signature),
+                0,
+                AnchorBranch::Governance,
+                protocol.config().network,
+            )?
+            .into(),
+    );
     let mut wallet_indexes = Vec::new();
     for (index, input) in all_inputs.iter().enumerate().skip(1) {
         let locator: &WalletKeyLocator = input
@@ -268,7 +274,7 @@ pub fn reissue(
         )?;
         wallet_indexes.push(index);
     }
-    finalize_lwk_wallet_inputs(signer, &mut pset, &wallet_indexes)?;
+    finalize_wallet_inputs(signer, network, &mut pset, &wallet_indexes)?;
     let output_count = pset.outputs().len();
     finish(
         pset,

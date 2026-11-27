@@ -1,8 +1,8 @@
+use crate::seed::Seed;
 use anyhow::Context;
 use damp_core::ledger::XOnlyKey;
 use damp_core::registry::{DeploymentId, DeploymentManifest};
 use elements::Address;
-use lwk_signer::SwSigner;
 
 use crate::SIGNER_SDK_VERSION;
 use crate::covenant::policy::protocol_for_deployment;
@@ -32,7 +32,7 @@ impl HolderRecipient {
 }
 
 pub(crate) fn derive_holder_address(
-    signer: &SwSigner,
+    signer: &Seed,
     network: DeploymentNetwork,
     deployment: &DeploymentManifest,
 ) -> anyhow::Result<DerivedHolderAddress> {
@@ -63,7 +63,6 @@ pub(crate) fn validate_recipient_address(
     address: &ConfidentialAddress,
 ) -> anyhow::Result<HolderRecipient> {
     require_network(network, deployment.network())?;
-    require_network(network, address.network())?;
     let owner = address.blinding_key().x_only_public_key().0;
     let protocol = protocol_for_deployment(deployment)?;
     anyhow::ensure!(

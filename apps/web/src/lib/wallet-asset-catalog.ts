@@ -1,4 +1,5 @@
 import type { Deployment } from "./domain";
+import { nativeAsset } from "./runtime-config";
 
 export type WalletAssetDetails = {
   label: string;
@@ -14,8 +15,9 @@ const unknownAsset: WalletAssetDetails = {
 
 export function createWalletAssetCatalog(deployments: readonly Deployment[]) {
   const catalog = new Map<string, WalletAssetDetails>();
+  const native = nativeAsset();
+  catalog.set(native.id, { label: native.name, ticker: native.ticker, precision: native.precision });
   for (const deployment of deployments) {
-    catalog.set(deployment.policyAsset, { label: "Liquid Bitcoin", ticker: "L-BTC", precision: 8 });
     if (deployment.reissuanceToken) {
       catalog.set(deployment.reissuanceToken, { label: `Reissuance token · ${deployment.asset.ticker}`, ticker: "TOKEN", precision: 0 });
     }

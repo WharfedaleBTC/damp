@@ -1,5 +1,5 @@
-use crate::network::DeploymentNetwork;
-use elements::{Address, AddressParams, secp256k1_zkp::PublicKey};
+use crate::network::ADDRESS_PARAMS;
+use elements::{Address, secp256k1_zkp::PublicKey};
 use serde::{Deserialize, Serialize};
 use std::{fmt, str::FromStr};
 
@@ -10,19 +10,18 @@ pub enum AddressError {
     Encoding(#[from] elements::AddressError),
     #[error("recipient address must be confidential")]
     Unconfidential,
-    #[error("recipient address must use Liquid testnet or Elements regtest")]
+    #[error("recipient address must be a Wharfedale address (wfc1…)")]
     Network,
     #[error("recipient address must use its canonical spelling")]
     Canonical,
 }
 
-/// A parsed confidential test-network address. Deployment ownership is checked separately.
+/// A parsed confidential Wharfedale address. Deployment ownership is checked separately.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(try_from = "String", into = "String")]
 pub struct ConfidentialAddress {
     address: Address,
     blinding_key: PublicKey,
-    network: DeploymentNetwork,
 }
 
 impl ConfidentialAddress {
@@ -32,28 +31,20 @@ impl ConfidentialAddress {
     pub const fn blinding_key(&self) -> PublicKey {
         self.blinding_key
     }
-    pub const fn network(&self) -> DeploymentNetwork {
-        self.network
-    }
 }
 
 impl TryFrom<Address> for ConfidentialAddress {
     type Error = AddressError;
     fn try_from(address: Address) -> Result<Self, Self::Error> {
-        let network = if address.params == &AddressParams::LIQUID_TESTNET {
-            DeploymentNetwork::LiquidTestnet
-        } else if address.params == &AddressParams::ELEMENTS {
-            DeploymentNetwork::ElementsRegtest
-        } else {
+        if address.params != &ADDRESS_PARAMS {
             return Err(AddressError::Network);
-        };
+        }
         let blinding_key = address
             .blinding_pubkey
             .ok_or(AddressError::Unconfidential)?;
         Ok(Self {
             address,
             blinding_key,
-            network,
         })
     }
 }
@@ -61,7 +52,7 @@ impl TryFrom<Address> for ConfidentialAddress {
 impl FromStr for ConfidentialAddress {
     type Err = AddressError;
     fn from_str(value: &str) -> Result<Self, Self::Err> {
-        let address: Address = value.parse()?;
+        let address = Address::parse_with_params(value, &ADDRESS_PARAMS)?;
         if address.to_string() != value {
             return Err(AddressError::Canonical);
         }

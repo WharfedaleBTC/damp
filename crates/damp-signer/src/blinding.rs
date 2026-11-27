@@ -6,12 +6,10 @@ use anyhow::Context;
 use elements::confidential::{AssetBlindingFactor, ValueBlindingFactor};
 use elements::pset::PartiallySignedTransaction;
 use elements::secp256k1_zkp::{
-    Generator, PedersenCommitment, RangeProof, SecretKey, SurjectionProof,
-    verify_commitments_sum_to_equal,
+    Generator, PedersenCommitment, SecretKey, verify_commitments_sum_to_equal,
 };
 use elements::{
-    AssetId, BlindAssetProofs, BlindValueProofs, RangeProofMessage, SurjectionInput, TxOut,
-    TxOutSecrets,
+    AssetId, RangeProof, RangeProofMessage, SurjectionInput, SurjectionProof, TxOut, TxOutSecrets,
 };
 use rand::thread_rng;
 
@@ -325,22 +323,22 @@ pub fn blind_assets_and_values(
             inner: key,
             compressed: true,
         });
-    output.asset_surjection_proof = txout.witness.surjection_proof;
-    output.value_rangeproof = txout.witness.rangeproof;
-    output.blind_asset_proof = Some(Box::new(SurjectionProof::blind_asset_proof(
+    output.asset_surjection_proof = present_surjection(txout.witness.surjection_proof);
+    output.value_rangeproof = present_range(txout.witness.rangeproof);
+    output.blind_asset_proof = Some(SurjectionProof::blind_asset_proof(
         &mut rng,
         elements::secp256k1_zkp::SECP256K1,
         asset,
         asset_bf,
-    )?));
-    output.blind_value_proof = Some(Box::new(RangeProof::blind_value_proof(
+    )?);
+    output.blind_value_proof = Some(RangeProof::blind_value_proof(
         &mut rng,
         elements::secp256k1_zkp::SECP256K1,
         value,
         amount_commitment,
         asset_commitment,
         value_bf,
-    )?));
+    )?);
     anyhow::ensure!(
         output.asset_comm.is_some() && output.amount_comm.is_some(),
         "selected token output did not become fully confidential"
@@ -468,10 +466,7 @@ fn blind_explicit_asset_value_bits<R: rand::RngCore + rand::CryptoRng>(
     let script_pubkey = output.script_pubkey.clone();
     let asset_generator =
         Generator::new_unblinded(elements::secp256k1_zkp::SECP256K1, asset.into_tag());
-    let message = RangeProofMessage {
-        asset,
-        bf: AssetBlindingFactor::zero(),
-    };
+    let message = RangeProofMessage::new(asset, AssetBlindingFactor::zero());
     let mut ephemeral = SecretKey::new(rng);
     let (nonce, mut shared) = elements::confidential::Nonce::with_ephemeral_sk(
         elements::secp256k1_zkp::SECP256K1,
@@ -491,7 +486,7 @@ fn blind_explicit_asset_value_bits<R: rand::RngCore + rand::CryptoRng>(
         amount_commitment,
         value,
         value_bf.into_inner(),
-        &message.to_bytes(),
+        &message.to_byte_array(),
         script_pubkey.as_bytes(),
         shared,
         0,
@@ -506,15 +501,15 @@ fn blind_explicit_asset_value_bits<R: rand::RngCore + rand::CryptoRng>(
         inner: key,
         compressed: true,
     });
-    output.value_rangeproof = Some(Box::new(rangeproof));
-    output.blind_value_proof = Some(Box::new(RangeProof::blind_value_proof(
+    output.value_rangeproof = Some(rangeproof);
+    output.blind_value_proof = Some(RangeProof::blind_value_proof(
         rng,
         elements::secp256k1_zkp::SECP256K1,
         value,
         amount_commitment,
         asset_generator,
         value_bf,
-    )?));
+    )?);
     Ok(())
 }
 
@@ -629,7 +624,7 @@ pub fn blind_audited_values(
                 .value_rangeproof
                 .as_ref()
                 .context("missing range")?
-                .serialize();
+                .to_vec();
             anyhow::ensure!(
                 bytes.len() == 5070 && bytes[..10] == [0x60, 0x3e, 0, 0, 0, 0, 0, 0, 0, 1],
                 "unexpected capped range encoding"
@@ -637,4 +632,15 @@ pub fn blind_audited_values(
         }
     }
     Ok(openings)
+}
+
+/// PSET proof fields are `None` when absent; elements 0.27 transaction witnesses
+/// encode absence as an empty proof instead.
+pub(crate) fn present_range(proof: RangeProof) -> Option<RangeProof> {
+    (!proof.is_empty()).then_some(proof)
+}
+
+/// See [`present_range`].
+pub(crate) fn present_surjection(proof: SurjectionProof) -> Option<SurjectionProof> {
+    (!proof.is_empty()).then_some(proof)
 }

@@ -1,12 +1,18 @@
 import { z } from "zod";
-import { maximumAssetBaseUnits, protocolId } from "./domain";
+import { maximumIssuanceBaseUnits, protocolId } from "./domain";
+import { configuredNetwork, networkSchema } from "./runtime-config";
+
+/** The largest whole display supply one issuance can create at this precision. */
+export function maximumDisplaySupply(precision: number) {
+  return maximumIssuanceBaseUnits / (10n ** BigInt(precision));
+}
 
 export function displaySupplyToBaseUnits(displaySupply: string, precision: number) {
   if (!/^[1-9][0-9]*$/.test(displaySupply)) throw new Error("Enter a positive whole-number display supply");
   if (!Number.isInteger(precision) || precision < 0 || precision > 8) throw new Error("Precision must be a whole number from 0 to 8");
   const baseUnits = BigInt(displaySupply) * (10n ** BigInt(precision));
-  if (baseUnits > maximumAssetBaseUnits) {
-    throw new Error("Initial supply is too large after applying asset precision");
+  if (baseUnits > maximumIssuanceBaseUnits) {
+    throw new Error(`Initial supply is too large: Wharfedale allows at most ${maximumDisplaySupply(precision)} per issuance at ${precision} decimals`);
   }
   return baseUnits;
 }
@@ -17,7 +23,7 @@ export const setupSchema = z.object({
   precision: z.number().int("Precision must be a whole number").min(0).max(8),
   supply: z.string().regex(/^[1-9][0-9]*$/, "Enter a positive whole-number display supply"),
   supplyMode: z.enum(["fixed", "issuer-managed"]),
-  network: z.enum(["liquid-testnet", "elements-regtest"]),
+  network: networkSchema,
 }).strict().superRefine((value, context) => {
   try {
     displaySupplyToBaseUnits(value.supply, value.precision);
@@ -34,11 +40,12 @@ export const bootstrapRecoverySchema = setupSchema.extend({
   protocol: z.literal(protocolId),
   deploymentSalt: z.string().regex(/^[0-9a-f]{64}$/),
   policyAsset: z.string().regex(/^[0-9a-f]{64}$/),
-  fundingAddresses: z.array(z.string().min(20)).length(2),
+  fundingAddresses: z.array(z.string().min(20)).min(1).max(2),
 }).strict();
 
 export const reissueSchema = z.object({
-  amount: z.string().regex(/^[1-9][0-9]*$/, "Enter a positive whole number of base units"),
+  amount: z.string().regex(/^[1-9][0-9]*$/, "Enter a positive whole number of base units")
+    .refine((value) => !/^[1-9][0-9]*$/.test(value) || BigInt(value) <= maximumIssuanceBaseUnits,`Wharfedale allows at most ${maximumIssuanceBaseUnits} base units per reissuance`),
 });
 
 export const sendSchema = z.object({
@@ -52,6 +59,6 @@ export type SetupForm = z.infer<typeof setupSchema>;
 export type ReissueForm = z.infer<typeof reissueSchema>;
 export type SendForm = z.infer<typeof sendSchema>;
 
-export function setupFormDefaults(network: SetupForm["network"] | undefined): SetupForm {
-  return { name: "", ticker: "", precision: 8, supply: "", supplyMode: "fixed", network: network ?? "liquid-testnet" };
+export function setupFormDefaults(network: SetupForm["network"] | undefined = configuredNetwork()): SetupForm {
+  return { name: "", ticker: "", precision: 8, supply: "", supplyMode: "fixed", network };
 }

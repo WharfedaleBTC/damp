@@ -1,8 +1,8 @@
+use crate::seed::Seed;
 use anyhow::Context;
 use elements::Script;
 use elements::bitcoin::PublicKey as BitcoinPublicKey;
 use elements::pset::{Output, PartiallySignedTransaction};
-use lwk_signer::SwSigner;
 
 use crate::SIGNER_SDK_VERSION;
 use crate::blinding;
@@ -14,8 +14,7 @@ use crate::ops::review::SplitFundingOutput;
 use crate::ops::review::SplitFundingResult;
 use crate::transaction::{
     add_validated_input, add_wallet_metadata, decode_confidential_wallet_utxo,
-    finalize_lwk_wallet_inputs, input_needs_confidential_change, set_lwk_genesis_hash_for,
-    verify_transaction_amounts,
+    finalize_wallet_inputs, input_needs_confidential_change, verify_transaction_amounts,
 };
 
 pub const MIN_SPLIT_OUTPUT_SAT: u64 = 1_001;
@@ -23,7 +22,7 @@ pub const MIN_SPLIT_FEE_SAT: u64 = 100;
 pub const MAX_SPLIT_FEE_SAT: u64 = 10_000;
 
 pub fn split_funding(
-    signer: &SwSigner,
+    signer: &Seed,
     network: DeploymentNetwork,
     request: SplitFundingRequest,
 ) -> anyhow::Result<SplitFundingResult> {
@@ -59,22 +58,12 @@ pub fn split_funding(
         "split source output cannot fund two useful issuance outputs after the fee; request another faucet output instead"
     );
 
-    // Bootstrap wallet discovery already watches these two addresses. Keeping
-    // the fixed branch/index pair avoids a hidden gap while distinct vouts keep
-    // the later issuance entropies independent.
+    // Both outputs pay the wallet's one key; distinct vouts keep the later issuance entropies
+    // independent.
+    let wallet = WalletKeyLocator::WALLET;
     let derived = [
-        keys::derive_wallet_address(
-            signer,
-            network,
-            crate::keys::WalletBranch::Receive,
-            0.try_into()?,
-        )?,
-        keys::derive_wallet_address(
-            signer,
-            network,
-            crate::keys::WalletBranch::Receive,
-            1.try_into()?,
-        )?,
+        keys::derive_wallet_address(signer, network, wallet.branch, wallet.index)?,
+        keys::derive_wallet_address(signer, network, wallet.branch, wallet.index)?,
     ];
     let destinations = derived
         .iter()
@@ -85,7 +74,6 @@ pub fn split_funding(
     let first = spendable / 2;
     let values = [first, spendable - first];
     let mut pset = PartiallySignedTransaction::new_v2();
-    set_lwk_genesis_hash_for(&mut pset, request.network, policy_asset)?;
     add_validated_input(&mut pset, &source);
     for (address, value) in destinations.iter().zip(values) {
         pset.add_output(Output::new_explicit(
@@ -111,7 +99,7 @@ pub fn split_funding(
         source_locator,
         &source.txout.script_pubkey,
     )?;
-    finalize_lwk_wallet_inputs(signer, &mut pset, &[0])?;
+    finalize_wallet_inputs(signer, network, &mut pset, &[0])?;
     let transaction = pset.extract_tx()?;
     verify_transaction_amounts(&transaction, std::slice::from_ref(&source.txout))
         .context("split transaction proof validation failed")?;
@@ -143,13 +131,7 @@ pub fn split_funding(
                 vout: u32::try_from(vout).expect("two outputs fit u32"),
                 amount: amount.to_string(),
                 confidential_address: address.confidential_address,
-                wallet_key: WalletKeyLocator {
-                    branch: crate::keys::WalletBranch::Receive,
-                    index: crate::keys::KeyIndex::try_from(
-                        u32::try_from(vout).expect("two outputs fit u32"),
-                    )
-                    .expect("two normal child indices"),
-                },
+                wallet_key: WalletKeyLocator::WALLET,
             })
             .collect(),
     })

@@ -1,5 +1,5 @@
 use damp_core::ledger::XOnlyKey;
-use elements::hashes::{Hash, sha256};
+use elements::hashes::sha256;
 use elements::secp256k1_zkp::{Error, Message, Secp256k1, schnorr::Signature};
 
 pub(crate) const REPORT_SIGNATURE_DOMAIN: &[u8] = b"DAMP/audit/report-signature/v2\0";

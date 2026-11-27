@@ -1,39 +1,29 @@
 import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { afterEach, describe, expect, it } from "vitest";
+import { describe, expect, it } from "vitest";
 
 const stylesheet = readFileSync(join(dirname(fileURLToPath(import.meta.url)), "styles.css"), "utf8");
 
-afterEach(() => {
-  document.querySelectorAll("[data-style-test]").forEach((element) => element.remove());
-});
+describe("Wharfedale design language", () => {
+  it("defines the signal green, the accent and the two type faces", () => {
+    expect(stylesheet).toContain("--signal: #072a1d;");
+    expect(stylesheet).toContain("--accent: #cdeb3f;");
+    expect(stylesheet).toMatch(/--font-sans: 'Archivo'/);
+    expect(stylesheet).toMatch(/--font-mono: 'IBM Plex Mono'/);
+  });
 
-describe("secondary buttons on the dark balance card", () => {
-  it.each([
-    ["policy-balance-error", "button", "Recheck policy"],
-    ["balance-actions", "a", "Receive"],
-  ])("keeps %s controls readable", (containerClass, tagName, label) => {
-    const style = document.createElement("style");
-    style.dataset.styleTest = "";
-    style.textContent = stylesheet;
-    document.head.append(style);
+  it("uses square corners everywhere", () => {
+    expect(stylesheet).not.toMatch(/border-radius:\s*[1-9]/);
+  });
 
-    const card = document.createElement("div");
-    card.dataset.styleTest = "";
-    card.className = "balance-card";
-    const container = document.createElement("div");
-    container.className = containerClass;
-    const button = document.createElement(tagName);
-    button.className = "button secondary";
-    button.textContent = label;
-    container.append(button);
-    card.append(container);
-    document.body.append(card);
+  it("draws primary actions in signal green and keeps outline buttons readable on dark plates", () => {
+    expect(stylesheet).toMatch(/\.button\.primary \{ background: var\(--signal\); color: #fff; \}/);
+    expect(stylesheet).toMatch(/\.button\.outline-light \{ color: #fff; border-color: var\(--paper-30\); \}/);
+  });
 
-    const computed = getComputedStyle(button);
-    expect(computed.color).toBe("rgb(233, 241, 247)");
-    expect(computed.backgroundColor).toBe("rgba(0, 0, 0, 0)");
-    expect(computed.borderTopColor).toBe("rgba(255, 255, 255, 0.3)");
+  it("stacks table rows on phones", () => {
+    expect(stylesheet).toMatch(/@media \(width < 48rem\) \{\s*\.table-wrap \{ overflow: visible; \}/);
+    expect(stylesheet).toContain("content: attr(data-label)");
   });
 });

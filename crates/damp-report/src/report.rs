@@ -60,7 +60,7 @@ impl Credentials {
             text,
             deployment: public.deployment,
         };
-        let proof = json!({"deploymentId":credentials.deployment.deployment_id(),"network":credentials.deployment.network().as_str()}).to_string();
+        let proof = json!({"deploymentId":credentials.deployment.deployment_id(),"network":credentials.deployment.network().as_string()}).to_string();
         credentials.sdk("sign-audit-report", json!({"reportJson":proof})).context("credential authorization or key/deployment mismatch; re-export from the issuer signer")?;
         Ok(credentials)
     }
@@ -659,7 +659,7 @@ fn build_snapshot(
         rows.add("gap", json!({"type":"supply-conservation-mismatch"}))?;
     }
     let report = json!({
-        "schema":"damp-audit-report/v2","deploymentId":request.deployment.deployment_id(),"network":request.deployment.network().as_str(),
+        "schema":"damp-audit-report/v2","deploymentId":request.deployment.deployment_id(),"network":request.deployment.network().as_string(),
         "tip":{"height":snapshot.tip(),"hash":snapshot.tip_hash()},"throughHeight":snapshot.through(),"minimumConfirmations":request.confirmations,
         "anchor":anchor,"policyRoot":latest_policy.map(|p| &p["policyRoot"]),"complete":complete,
         "coverage":"all-blocks-since-bootstrap-through-confirmed-snapshot","provider":chain.label(),

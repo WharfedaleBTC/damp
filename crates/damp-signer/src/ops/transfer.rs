@@ -1,7 +1,6 @@
 use anyhow::Context;
 use elements::Script;
 use elements::bitcoin::PublicKey as BitcoinPublicKey;
-use elements::hashes::Hash as _;
 use elements::pset::{Output, PartiallySignedTransaction};
 use elements::secp256k1_zkp::{Keypair, Message, schnorr::Signature};
 
@@ -17,15 +16,15 @@ use crate::network::DeploymentNetwork;
 use crate::ops::request::TransferRequest;
 use crate::ops::review::OperationReview;
 use crate::ops::review::SignedOperation;
+use crate::seed::Seed;
 use crate::transaction::{
     ValidatedUtxo, add_validated_input, add_wallet_metadata, decode_confidential_wallet_utxo,
-    decode_utxo, finalize_lwk_wallet_inputs, select_fee_funding, select_smallest_sufficient,
-    set_lwk_genesis_hash, wallet_address,
+    decode_utxo, finalize_wallet_inputs, select_fee_funding, select_smallest_sufficient,
+    wallet_address,
 };
-use lwk_signer::SwSigner;
 
 pub fn sign_transfer(
-    signer: &SwSigner,
+    signer: &Seed,
     network: DeploymentNetwork,
     request: TransferRequest,
 ) -> anyhow::Result<SignedOperation> {
@@ -101,7 +100,6 @@ pub fn sign_transfer(
     let recipient_address = recipient.address().as_address();
 
     let mut pset = PartiallySignedTransaction::new_v2();
-    set_lwk_genesis_hash(&mut pset, &request.deployment)?;
     add_validated_input(&mut pset, &verifier);
     for utxo in &selected_regulated {
         add_validated_input(&mut pset, utxo);
@@ -207,7 +205,7 @@ pub fn sign_transfer(
         AnchorBranch::Verifier,
         protocol.config().network,
     )?;
-    pset.inputs_mut()[0].final_script_witness = Some(verifier_stack);
+    pset.inputs_mut()[0].final_script_witness = Some(verifier_stack.into());
 
     for (index, input) in all_inputs.iter().enumerate().take(first_fee_index).skip(1) {
         let holder = input
@@ -226,8 +224,11 @@ pub fn sign_transfer(
             Keypair::from_secret_key(elements::secp256k1_zkp::SECP256K1, &xprv.secret_key());
         let signature: Signature =
             elements::secp256k1_zkp::SECP256K1.sign_schnorr(&message, &keypair);
-        pset.inputs_mut()[index].final_script_witness =
-            Some(protocol.finalize_user(&pset, owner, signature, index)?);
+        pset.inputs_mut()[index].final_script_witness = Some(
+            protocol
+                .finalize_user(&pset, owner, signature, index)?
+                .into(),
+        );
     }
 
     let mut wallet_indexes = Vec::new();
@@ -244,7 +245,7 @@ pub fn sign_transfer(
         )?;
         wallet_indexes.push(index);
     }
-    finalize_lwk_wallet_inputs(signer, &mut pset, &wallet_indexes)?;
+    finalize_wallet_inputs(signer, network, &mut pset, &wallet_indexes)?;
     let output_count = pset.outputs().len();
     finish(
         pset,
@@ -263,7 +264,7 @@ pub fn sign_transfer(
 }
 
 fn validate_holder_inputs(
-    signer: &SwSigner,
+    signer: &Seed,
     protocol: &Protocol,
     inputs: &[ValidatedUtxo],
 ) -> anyhow::Result<(elements::schnorr::XOnlyPublicKey, crate::keys::KeyIndex)> {

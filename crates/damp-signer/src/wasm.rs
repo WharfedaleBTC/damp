@@ -86,6 +86,16 @@ impl DampSigner {
         to_js(&self.inner.transfer(from_js(value)?).map_err(js_error)?)
     }
 
+    #[wasm_bindgen(js_name=signPause)]
+    pub fn pause(&self, value: JsValue) -> Result<JsValue, JsError> {
+        to_js(&self.inner.pause(from_js(value)?).map_err(js_error)?)
+    }
+
+    #[wasm_bindgen(js_name=signResume)]
+    pub fn resume(&self, value: JsValue) -> Result<JsValue, JsError> {
+        to_js(&self.inner.resume(from_js(value)?).map_err(js_error)?)
+    }
+
     #[wasm_bindgen(js_name=signPolicyUpdate)]
     pub fn update_policy(&self, value: JsValue) -> Result<JsValue, JsError> {
         to_js(
@@ -94,6 +104,14 @@ impl DampSigner {
                 .update_policy(from_js(value)?)
                 .map_err(js_error)?,
         )
+    }
+
+    /// `{deployment, issuerDerivationIndex, path, content}` → hex BIP340 signature by the issuer.
+    #[wasm_bindgen(js_name=signRegistryPublication)]
+    pub fn sign_publication(&self, value: JsValue) -> Result<String, JsError> {
+        self.inner
+            .sign_publication(&from_js(value)?)
+            .map_err(js_error)
     }
 
     #[wasm_bindgen(js_name=bootstrap)]
@@ -182,8 +200,37 @@ pub fn derive_key_index(deployment_salt: &str, role: &str) -> Result<u32, JsErro
 
 #[wasm_bindgen(js_name=generateMnemonic)]
 pub fn generate_mnemonic() -> Result<String, JsError> {
-    let (_, mnemonic) = lwk_signer::SwSigner::random(false).map_err(js_error)?;
+    let mnemonic = crate::seed::Seed::random_mnemonic();
     Ok(mnemonic.to_string())
+}
+
+/// Run one audit operation (`recover-audit`, `issuer-opening`, `holder-address`, …) with
+/// credentials from `exportAuditCredentials`, kept in this page's memory. The issuer reads its
+/// report in the app; no service and no file is involved.
+#[wasm_bindgen(js_name=executeAuditCredentials)]
+pub fn execute_audit_credentials(
+    credentials: &str,
+    operation: &str,
+    request: JsValue,
+) -> Result<JsValue, JsError> {
+    let scope: serde_json::Value = serde_json::from_str(credentials).map_err(js_error)?;
+    let deployment: DeploymentManifest =
+        serde_json::from_value(scope["deployment"].clone()).map_err(js_error)?;
+    to_js(
+        &crate::audit::credentials::execute(
+            credentials,
+            deployment.network(),
+            operation,
+            from_js(request)?,
+        )
+        .map_err(js_error)?,
+    )
+}
+
+/// The deployment's pause output script (hex): where the verifier output sits while transfers are paused.
+#[wasm_bindgen(js_name=pauseScript)]
+pub fn pause_script(deployment: JsValue) -> Result<String, JsError> {
+    crate::ops::pause::pause_script(&from_js(deployment)?).map_err(js_error)
 }
 
 #[wasm_bindgen(js_name=verifyAuditReport)]

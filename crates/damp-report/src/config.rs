@@ -94,12 +94,13 @@ impl Config {
                 let u =
                     reqwest::Url::parse(url).map_err(|_| anyhow::anyhow!("invalid Esplora URL"))?;
                 ensure!(
-                    u.scheme() == "https"
+                    (u.scheme() == "https"
+                        || (u.scheme() == "http" && crate::provider::is_loopback(&u)))
                         && u.username().is_empty()
                         && u.password().is_none()
                         && u.query().is_none()
                         && u.fragment().is_none(),
-                    "Esplora requires an HTTPS URL without credentials, query or fragment"
+                    "Esplora requires an HTTPS (or loopback HTTP) URL without credentials, query or fragment"
                 );
             }
             ProviderConfig::Rpc { port, .. } => ensure!(*port > 0, "RPC port must be 1..65535"),

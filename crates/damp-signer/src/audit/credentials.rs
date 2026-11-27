@@ -65,7 +65,7 @@ fn verify(text: &str, signature: &str, key: &str) -> anyhow::Result<()> {
 }
 
 pub(crate) fn export_json(
-    signer: &lwk_signer::SwSigner,
+    signer: &crate::seed::Seed,
     network: DeploymentNetwork,
     request: Value,
 ) -> anyhow::Result<zeroize::Zeroizing<String>> {
@@ -95,7 +95,7 @@ pub(crate) fn export_json(
     )?;
     let report_public = keys::xonly_from_xprv(&report_key).to_string();
     let certificate_json = serde_json::to_string(
-        &json!({"schema":"damp-audit-report-authorization/v1","deploymentId":id,"network":deployment.network().as_str(),"reportPublicKey":report_public,"issuerPublicKey":deployment.issuer_public_key(),"auditPublicKey":audit.public_key}),
+        &json!({"schema":"damp-audit-report-authorization/v1","deploymentId":id,"network":deployment.network().as_string(),"reportPublicKey":report_public,"issuerPublicKey":deployment.issuer_public_key(),"auditPublicKey":audit.public_key}),
     )?;
     let signature = report::sign_report(
         signer,
@@ -178,7 +178,7 @@ pub fn execute(
     anyhow::ensure!(
         certificate["schema"] == "damp-audit-report-authorization/v1"
             && certificate["deploymentId"] == id.to_string()
-            && certificate["network"] == credentials.deployment.network().as_str()
+            && certificate["network"] == credentials.deployment.network().as_string()
             && certificate["issuerPublicKey"]
                 == credentials.deployment.issuer_public_key().to_string()
             && certificate["auditPublicKey"]
@@ -273,7 +273,7 @@ pub fn execute(
             let report: Value = serde_json::from_str(text)?;
             anyhow::ensure!(
                 report["deploymentId"] == id.to_string()
-                    && report["network"] == credentials.deployment.network().as_str(),
+                    && report["network"] == credentials.deployment.network().as_string(),
                 "report scope mismatch"
             );
             let secret = Secret(SecretKey::from_str(&credentials.report_secret)?);

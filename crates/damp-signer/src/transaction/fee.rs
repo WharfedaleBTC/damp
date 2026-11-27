@@ -1,12 +1,21 @@
 use anyhow::Context;
 use elements::Transaction;
 
-/// Validate the reviewed fee against the exact finalized Liquid transaction shape.
-///
-/// LWK's transaction builder cannot construct the custom Simplicity inputs used here, so the
-/// signer builds those inputs itself. Once every witness and proof is present, however, LWK's
-/// fee utility can price the exact ELIP-200 discounted weight without relying on browser-side
-/// byte-count guesses.
+/// Fee rate the signer requires, in fee-asset base units per 1000 virtual bytes. Ten times the
+/// Wharfedale mempool's minimum (`min_fee_per_kvb = 10`), so a node with a raised minimum still
+/// relays DAMP transactions.
+pub const FEE_PER_KVB: u64 = 100;
+
+/// The minimum fee of a finalized transaction: `ceil(vsize · FEE_PER_KVB / 1000)`, with
+/// `vsize = ceil(weight / 4)` as the Wharfedale mempool computes it.
+#[must_use]
+pub fn minimum_fee(transaction: &Transaction) -> u64 {
+    let vsize = (transaction.weight() as u64).div_ceil(4);
+    (vsize * FEE_PER_KVB).div_ceil(1000)
+}
+
+/// Validate the reviewed fee against the exact finalized transaction: every witness and proof
+/// is present, so its weight is exact.
 pub fn validate_network_fee(transaction: &Transaction, reviewed_fee: u64) -> anyhow::Result<()> {
     let paid_fee = transaction
         .output
@@ -24,11 +33,10 @@ pub fn validate_network_fee(transaction: &Transaction, reviewed_fee: u64) -> any
         "final transaction fee differs from the reviewed fee"
     );
 
-    let minimum =
-        lwk_common::calculate_fee(transaction.discount_weight(), lwk_common::DEFAULT_FEE_RATE);
+    let minimum = minimum_fee(transaction);
     anyhow::ensure!(
         paid_fee >= minimum,
-        "reviewed fee is below LWK's finalized transaction minimum of {minimum} sats"
+        "reviewed fee is below the finalized transaction's minimum of {minimum} base units"
     );
     Ok(())
 }

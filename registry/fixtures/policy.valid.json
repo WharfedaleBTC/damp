@@ -1,7 +1,7 @@
 {
   "schema": "simplicity-damp-registry-v1",
   "protocol": "simplicity-damp/v0.2",
-  "deploymentId": "ef885297eaa75868748190579b5f91aeb9fd84c385a58858c39991965f04a373",
+  "deploymentId": "fcfcfa9f9ac2229d0ccdc946f69c12d3dc508e9294ba78b105a14ccab3be703b",
   "sequence": 0,
   "parentPolicyRoot": null,
   "parentVerifierScriptHash": null,

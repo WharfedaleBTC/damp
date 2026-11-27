@@ -1,0 +1,59 @@
+# DAMP on the local Wharfedale network (wharfedale/: make run): the issuer console at
+# http://localhost:8091 and the registry service that holds the registry. Use the Makefile in the repository root. The image is built from
+# source: the build context is the folder holding damp/, wharfedale/, wharfedale-sdk-rs/ and
+# malachite/.
+
+name: damp
+
+services:
+  # `damp` on the shared network: the Wharfedale web app reads the registry at http://damp/registry/
+  # (its service there is `web`, so this one must not be).
+  damp:
+    image: damp-web:dev
+    build:
+      context: ../..
+      dockerfile: damp/docker/web.Dockerfile
+    environment:
+      NODE_UPSTREAM: http://rpc0:18443
+      FAUCET_UPSTREAM: http://web:8080
+      EXPLORER_URL: http://localhost:8080
+      # Holders use the Wharfedale web app's wallet; this app links to it.
+      WALLET_URL: http://localhost:8080
+      REGISTRY_UPSTREAM: http://damp-registry:8780
+    volumes:
+      # Read-only here: only the registry service writes it.
+      - registry:/registry:ro
+    ports: ["8091:80"]
+    restart: unless-stopped
+    networks: [wharfedale]
+    logging:
+      driver: json-file
+      options: { max-size: 10m, max-file: "3" }
+
+  # The registry's one writer: stores issuer-signed manifests and policies after checking them
+  # against the chain (POST /registry/publish through the console's nginx).
+  damp-registry:
+    image: damp-registry:dev
+    build:
+      context: ../..
+      dockerfile: damp/docker/registry.Dockerfile
+    environment:
+      DAMP_REGISTRY_ESPLORA: http://rpc0:18443
+      # Comma-separated issuer keys (x-only hex) allowed to publish; empty allows every issuer.
+      DAMP_REGISTRY_ALLOWED_ISSUERS: ${DAMP_REGISTRY_ALLOWED_ISSUERS:-}
+    volumes:
+      - registry:/registry
+    restart: unless-stopped
+    networks: [wharfedale]
+    logging:
+      driver: json-file
+      options: { max-size: 10m, max-file: "3" }
+
+networks:
+  wharfedale:
+    external: true
+    name: wharfedale_default
+
+volumes:
+  # Published deployment manifests and policy snapshots (the registry service; `make publish`).
+  registry:

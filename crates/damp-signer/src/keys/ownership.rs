@@ -10,6 +10,16 @@ pub struct WalletKeyLocator {
     pub index: KeyIndex,
 }
 
+impl WalletKeyLocator {
+    /// The wallet's one key, `m/86'/1'/0'/0/0`, as in the Wharfedale web wallet and the lending
+    /// app: fee funding, change and split outputs all pay it. Other locators still sign and
+    /// unblind coins already paid to them.
+    pub const WALLET: Self = Self {
+        branch: WalletBranch::Receive,
+        index: KeyIndex::ZERO,
+    };
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct HolderKeyLocator {

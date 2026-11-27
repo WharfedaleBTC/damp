@@ -2,7 +2,7 @@ import { manifestFixture } from "../test/fixtures";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 const mocks = vi.hoisted(() => ({
-  signer: { connected: false, network: "liquid-testnet" as "liquid-testnet" | "elements-regtest", fingerprint: undefined as string | undefined, profileId: undefined as string | undefined },
+  signer: { connected: false, network: "wharfedale/0202020202020202020202020202020202020202020202020202020202020202" as string, fingerprint: undefined as string | undefined, profileId: undefined as string | undefined },
   deriveIssuer: vi.fn(),
   putDeployment: vi.fn(),
   getDeployment: vi.fn(),
@@ -29,8 +29,9 @@ vi.mock("./policy-registry", () => ({
   sha256Hex: vi.fn(() => Promise.resolve("aa".repeat(32))),
 }));
 
-vi.mock("./github", () => ({
-  deploymentRegistryPath: (deploymentId: string) => `registry/deployments/${deploymentId}.json`,
+vi.mock("./registry", () => ({
+  deploymentRegistryPath: (deploymentId: string) => `deployments/${deploymentId}.json`,
+  registryFileUrl: (path: string) => `http://registry.test/registry/${path}`,
   verifyCanonicalRegistryFile: vi.fn(),
 }));
 
@@ -43,6 +44,7 @@ import {
   attachIssuerControl,
   persistPublicDeploymentImport,
   publicImportHasIssuerAuthority,
+  readPublicManifestSource,
   validatePublicDeploymentImport,
 } from "./deployment-import";
 import type { Deployment, DeploymentManifest, PolicySnapshot } from "./domain";
@@ -50,7 +52,7 @@ import type { Deployment, DeploymentManifest, PolicySnapshot } from "./domain";
 const deploymentId = "09".repeat(32);
 const manifest: DeploymentManifest = {
   ...manifestFixture(),
-  network: "elements-regtest",
+  network: "wharfedale/0202020202020202020202020202020202020202020202020202020202020202",
   policyAsset: "01".repeat(32),
   regulatedAsset: "02".repeat(32),
   verifierAsset: "03".repeat(32),
@@ -98,7 +100,7 @@ describe("role-neutral deployment import", () => {
   beforeEach(() => {
     vi.clearAllMocks();
     mocks.signer.connected = false;
-    mocks.signer.network = "liquid-testnet";
+    mocks.signer.network = "wharfedale/0202020202020202020202020202020202020202020202020202020202020202";
     mocks.getDeployment.mockResolvedValue(undefined);
   });
 
@@ -111,15 +113,32 @@ describe("role-neutral deployment import", () => {
         genesis: manifest.genesisAnchor,
         live: { txid: "13".repeat(32), vout: 0 as const, scriptPubkey: "51", confirmations: 2 },
         path: [manifest.genesisAnchor],
+        hops: [],
         tipHeight: 100,
       })),
       resolvePolicy: vi.fn(() => Promise.resolve(snapshot)),
     });
 
-    expect(verifyCanonicalManifest).toHaveBeenCalledWith(`registry/deployments/${deploymentId}.json`, manifest);
+    expect(verifyCanonicalManifest).toHaveBeenCalledWith(`deployments/${deploymentId}.json`, manifest);
     expect(result.deployment.publication).toBe("published");
     expect(result.deployment.issuerDerivationIndex).toBeUndefined();
     expect(publicImportHasIssuerAuthority(result.deployment)).toBe(false);
+  });
+
+  it("reads a pasted deployment ID from the registry directory", async () => {
+    const request = vi.fn(async () => new Response(JSON.stringify(manifest))) as unknown as typeof fetch;
+    await expect(readPublicManifestSource(deploymentId, request)).resolves.toEqual(manifest);
+    expect(String(vi.mocked(request).mock.calls[0][0])).toBe(`http://registry.test/registry/deployments/${deploymentId}.json`);
+  });
+
+  it("rejects a manifest of another chain before any registry or chain request", async () => {
+    const verifyCanonicalManifest = vi.fn();
+    const traverseAnchor = vi.fn();
+    await expect(validatePublicDeploymentImport(JSON.stringify({ ...manifest, network: `wharfedale/${"03".repeat(32)}` }), {
+      validateDeployment: vi.fn(), verifyCanonicalManifest, traverseAnchor, resolvePolicy: vi.fn(),
+    })).rejects.toThrow(/configured for/);
+    expect(verifyCanonicalManifest).not.toHaveBeenCalled();
+    expect(traverseAnchor).not.toHaveBeenCalled();
   });
 
   it("fails before persistence when canonical bytes do not match", async () => {
@@ -135,7 +154,7 @@ describe("role-neutral deployment import", () => {
     await persistPublicDeploymentImport({ deployment: injected, snapshot });
     expect(mocks.putDeployment).toHaveBeenLastCalledWith(expect.objectContaining({ issuerDerivationIndex: undefined, issuerFingerprint: undefined }));
 
-    const issuerProfileId = `elements-regtest:${"aa".repeat(32)}`;
+    const issuerProfileId = `wharfedale/0202020202020202020202020202020202020202020202020202020202020202:${"aa".repeat(32)}`;
     mocks.getDeployment.mockResolvedValue({ ...importedDeployment(), issuerDerivationIndex: 7, issuerFingerprint: "aabbccdd", issuerProfileId });
     await persistPublicDeploymentImport({ deployment: injected, snapshot });
     expect(mocks.putDeployment).toHaveBeenLastCalledWith(expect.objectContaining({ issuerDerivationIndex: 7, issuerFingerprint: "aabbccdd", issuerProfileId }));
@@ -144,15 +163,15 @@ describe("role-neutral deployment import", () => {
   it("keeps issuer attachment network- and key-gated", async () => {
     mocks.signer.connected = true;
     mocks.signer.fingerprint = "aabbccdd";
-    mocks.signer.profileId = `elements-regtest:${"aa".repeat(32)}`;
-    mocks.signer.network = "liquid-testnet";
-    await expect(attachIssuerControl(importedDeployment())).rejects.toThrow("Reconnect the DAMP signer for elements-regtest");
+    mocks.signer.profileId = `wharfedale/0202020202020202020202020202020202020202020202020202020202020202:${"aa".repeat(32)}`;
+    mocks.signer.network = `wharfedale/${"03".repeat(32)}`;
+    await expect(attachIssuerControl(importedDeployment())).rejects.toThrow("Reconnect the DAMP signer for wharfedale/0202020202020202020202020202020202020202020202020202020202020202");
     expect(mocks.deriveIssuer).not.toHaveBeenCalled();
 
-    mocks.signer.network = "elements-regtest";
+    mocks.signer.network = "wharfedale/0202020202020202020202020202020202020202020202020202020202020202";
     mocks.deriveIssuer.mockResolvedValue({ publicKey: manifest.issuerPublicKey, derivationIndex: 42 });
     const attached = await attachIssuerControl(importedDeployment());
-    expect(mocks.deriveIssuer).toHaveBeenCalledWith(manifest.deploymentSalt, "issuer", "elements-regtest");
+    expect(mocks.deriveIssuer).toHaveBeenCalledWith(manifest.deploymentSalt, "issuer", "wharfedale/0202020202020202020202020202020202020202020202020202020202020202");
     expect(attached.issuerDerivationIndex).toBe(42);
     expect(attached.issuerFingerprint).toBe("aabbccdd");
     expect(attached.issuerProfileId).toBe(mocks.signer.profileId);

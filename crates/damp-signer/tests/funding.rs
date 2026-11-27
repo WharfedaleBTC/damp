@@ -12,7 +12,7 @@ use support::{MNEMONIC, confidential_funding_utxo, funding_utxo, parent_utxo, pu
 
 fn request(asset: AssetId, source_utxos: Vec<Utxo>) -> SplitFundingRequest {
     SplitFundingRequest {
-        network: DeploymentNetwork::ElementsRegtest,
+        network: DeploymentNetwork::wharfedale([2; 32]),
         policy_asset: public_asset(asset),
         source_utxos,
         fee: "500".parse().expect("valid fixture amount"),
@@ -21,8 +21,8 @@ fn request(asset: AssetId, source_utxos: Vec<Utxo>) -> SplitFundingRequest {
 
 #[test]
 fn split_conserves_value_and_shape() -> anyhow::Result<()> {
-    let signer = Signer::new(MNEMONIC, DeploymentNetwork::ElementsRegtest)?;
-    let network = DeploymentNetwork::ElementsRegtest;
+    let signer = Signer::new(MNEMONIC, DeploymentNetwork::wharfedale([2; 32]))?;
+    let network = DeploymentNetwork::wharfedale([2; 32]);
     let asset = AssetId::from_str(&"aa".repeat(32))?;
     let source = funding_utxo(&signer, network, asset, 100_000, 1, 0)?;
     let result = signer.split_funding(request(asset, vec![source]))?;
@@ -39,8 +39,8 @@ fn split_conserves_value_and_shape() -> anyhow::Result<()> {
 
 #[test]
 fn split_handles_odd_values_and_confidential_inputs() -> anyhow::Result<()> {
-    let signer = Signer::new(MNEMONIC, DeploymentNetwork::ElementsRegtest)?;
-    let network = DeploymentNetwork::ElementsRegtest;
+    let signer = Signer::new(MNEMONIC, DeploymentNetwork::wharfedale([2; 32]))?;
+    let network = DeploymentNetwork::wharfedale([2; 32]);
     let asset = AssetId::from_str(&"ab".repeat(32))?;
     let source = confidential_funding_utxo(&signer, network, asset, 100_001, 0)?;
     let result = signer.split_funding(request(asset, vec![source]))?;
@@ -61,8 +61,8 @@ fn split_handles_odd_values_and_confidential_inputs() -> anyhow::Result<()> {
 
 #[test]
 fn split_rejects_unnecessary_or_unusable_shapes() -> anyhow::Result<()> {
-    let signer = Signer::new(MNEMONIC, DeploymentNetwork::ElementsRegtest)?;
-    let network = DeploymentNetwork::ElementsRegtest;
+    let signer = Signer::new(MNEMONIC, DeploymentNetwork::wharfedale([2; 32]))?;
+    let network = DeploymentNetwork::wharfedale([2; 32]);
     let asset = AssetId::from_str(&"ac".repeat(32))?;
     let empty = signer.split_funding(request(asset, vec![])).unwrap_err();
     assert_eq!(
@@ -127,7 +127,7 @@ fn split_rejects_unnecessary_or_unusable_shapes() -> anyhow::Result<()> {
     );
 
     let mismatch = SplitFundingRequest {
-        network: DeploymentNetwork::LiquidTestnet,
+        network: DeploymentNetwork::wharfedale([3; 32]),
         policy_asset: public_asset(asset),
         source_utxos: vec![funding_utxo(&signer, network, asset, 10_000, 9, 0)?],
         fee: "500".parse().expect("valid fixture amount"),
@@ -140,8 +140,8 @@ fn split_rejects_unnecessary_or_unusable_shapes() -> anyhow::Result<()> {
     assert_eq!(
         source.downcast_ref::<simplicity_damp_signer::network::NetworkMismatch>(),
         Some(&simplicity_damp_signer::network::NetworkMismatch {
-            signer: DeploymentNetwork::ElementsRegtest,
-            requested: DeploymentNetwork::LiquidTestnet,
+            signer: DeploymentNetwork::wharfedale([2; 32]),
+            requested: DeploymentNetwork::wharfedale([3; 32]),
         })
     );
     Ok(())
@@ -149,8 +149,8 @@ fn split_rejects_unnecessary_or_unusable_shapes() -> anyhow::Result<()> {
 
 #[test]
 fn split_outputs_bootstrap_with_distinct_asset_roles() -> anyhow::Result<()> {
-    let signer = Signer::new(MNEMONIC, DeploymentNetwork::ElementsRegtest)?;
-    let network = DeploymentNetwork::ElementsRegtest;
+    let signer = Signer::new(MNEMONIC, DeploymentNetwork::wharfedale([2; 32]))?;
+    let network = DeploymentNetwork::wharfedale([2; 32]);
     let asset = AssetId::from_str(&"ad".repeat(32))?;
     let source = funding_utxo(&signer, network, asset, 100_000, 5, 0)?;
     let split = signer.split_funding(request(asset, vec![source]))?;
@@ -168,7 +168,7 @@ fn split_outputs_bootstrap_with_distinct_asset_roles() -> anyhow::Result<()> {
         })
         .collect();
     let bootstrapped = signer.bootstrap(BootstrapRequest {
-        network: DeploymentNetwork::ElementsRegtest,
+        network: DeploymentNetwork::wharfedale([2; 32]),
         policy_asset: public_asset(asset),
         deployment_salt: "45".repeat(32).parse()?,
         asset: AssetMetadata::new("Split lifecycle".to_owned(), "SPL".to_owned(), 0)?,

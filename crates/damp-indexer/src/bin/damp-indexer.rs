@@ -6,7 +6,7 @@ use damp_indexer::{
 };
 use std::io::IsTerminal;
 
-const HELP: &str = "DAMP public history indexer, experimental Liquid testnet / Elements regtest
+const HELP: &str = "DAMP public history indexer, experimental, for Wharfedale chains
 
 Usage:
   damp-indexer --help
@@ -19,7 +19,7 @@ It waits for open, then pin/scan commands and provider replies on stdin.
 No node connection or scan starts automatically. No mnemonic or access token
 belongs in the session. Only public chain data enters the index.
 Use a client that supplies a chain provider and a private index directory.
-Liquid testnet can use public history; regtest needs your local chain provider.
+A Wharfedale node serves both its JSON-RPC and its Esplora REST API.
 Read crates/damp-indexer/README.md for setup and readiness/troubleshooting.
 
 Token commands save a secret to an owner-only file without printing it.

@@ -2,8 +2,8 @@ use super::Operation;
 use crate::audit::{credentials as audit_credentials, report};
 use crate::covenant::program as protocol;
 use crate::network::DeploymentNetwork;
+use crate::seed::Seed;
 use crate::{Error, Signer};
-use lwk_signer::SwSigner;
 
 /// Decode JSON once, then execute the selected typed operation.
 ///
@@ -56,6 +56,6 @@ pub fn export_audit_credentials_json(
     network: DeploymentNetwork,
     request: serde_json::Value,
 ) -> anyhow::Result<zeroize::Zeroizing<String>> {
-    let signer = SwSigner::new(mnemonic, false)?;
+    let signer = Seed::new(mnemonic)?;
     audit_credentials::export_json(&signer, network, request)
 }

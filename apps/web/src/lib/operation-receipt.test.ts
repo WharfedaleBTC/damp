@@ -28,10 +28,10 @@ import type { Deployment } from "./domain";
 
 const deployment = {
   deploymentId: "09".repeat(32),
-  network: "liquid-testnet",
+  network: "wharfedale/0202020202020202020202020202020202020202020202020202020202020202",
   asset: { ticker: "RGA" },
 } as Deployment;
-const signerProfileId = `liquid-testnet:${"aa".repeat(32)}`;
+const signerProfileId = `wharfedale/0202020202020202020202020202020202020202020202020202020202020202:${"aa".repeat(32)}`;
 
 describe("terminal operation receipts", () => {
   beforeEach(() => receipts.clear());
@@ -70,14 +70,14 @@ describe("terminal operation receipts", () => {
   it("never restores signer A's terminal operation under signer B", async () => {
     const receipt = createOperationReceipt({ deployment, operation: "transfer", txid: "de".repeat(32), amount: "4", signerProfileId });
     await saveOperationReceipt(receipt);
-    await expect(loadOperationReceipt(deployment.deploymentId, "transfer", `liquid-testnet:${"bb".repeat(32)}`)).resolves.toBeUndefined();
+    await expect(loadOperationReceipt(deployment.deploymentId, "transfer", `wharfedale/0202020202020202020202020202020202020202020202020202020202020202:${"bb".repeat(32)}`)).resolves.toBeUndefined();
     await expect(loadOperationReceipt(deployment.deploymentId, "transfer", signerProfileId)).resolves.toEqual(receipt);
   });
 
-  it("provides an external explorer only for Liquid testnet", () => {
+  it("links the configured explorer only for the configured chain", () => {
     const txid = "ef".repeat(32);
-    expect(transactionExplorerUrl("liquid-testnet", txid)).toContain(txid);
-    expect(transactionExplorerUrl("elements-regtest", txid)).toBeUndefined();
+    expect(transactionExplorerUrl("wharfedale/0202020202020202020202020202020202020202020202020202020202020202", txid)).toBe(`http://explorer.test/tx/${txid}`);
+    expect(transactionExplorerUrl(`wharfedale/${"03".repeat(32)}`, txid)).toBeUndefined();
   });
 
   it("blocks repeat clicks while signing and blocks all clicks after a terminal receipt", () => {
