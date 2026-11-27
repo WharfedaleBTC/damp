@@ -2,6 +2,7 @@ import { deploymentManifestSchema, HASH, type DeploymentManifest } from "./domai
 import { sha256Hex } from "./bytes";
 import { downloadBlob } from "./download-json";
 import { configuredNetwork, registryBaseUrl } from "./runtime-config";
+import { copyText } from "./clipboard";
 
 /**
  * The registry is a static directory served next to the app (`registryUrl` in /config.json):
@@ -164,7 +165,7 @@ export function downloadCanonicalRegistryFile(path: string, content: unknown) {
 
 export async function copyCanonicalRegistryFile(path: string, content: unknown) {
   assertRegistryPath(path);
-  await navigator.clipboard.writeText(canonicalRegistryContent(content));
+  await copyText(canonicalRegistryContent(content));
   return { path };
 }
 

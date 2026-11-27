@@ -1,6 +1,7 @@
 import { userFacingError } from "../lib/domain";
 import { Check, Copy, TriangleAlert } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
+import { copyText } from "../lib/clipboard";
 
 type CopyState = "idle" | "copying" | "copied" | "failed";
 
@@ -54,8 +55,7 @@ export function ClipboardCopyButton({
     const attempt = ++request.current;
     setState("copying");
     try {
-      if (!navigator.clipboard?.writeText) throw new Error("Clipboard access is unavailable in this browser.");
-      await navigator.clipboard.writeText(copiedValue);
+      await copyText(copiedValue);
       if (request.current !== attempt || currentIdentity.current !== copiedIdentity) return;
       setState("copied");
       onNotice?.({ tone: "success", message: `${accessibleLabel} copied.` });

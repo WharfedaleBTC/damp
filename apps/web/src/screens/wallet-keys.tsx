@@ -6,6 +6,7 @@ import { AppShell } from "../components/ui";
 import { generateMnemonic, validatePhrase } from "../lib/damp-signer";
 import { userFacingError } from "../lib/domain";
 import { normalizePhrase, suggestedWalletName, useWallets, wallets } from "../lib/wallets";
+import { copyText } from "../lib/clipboard";
 
 /** Same key and addresses as the Wharfedale web wallet for the same phrase. */
 const keyHint = "BIP39, key at m/86′/1′/0′/0/0: the same wallet as the Wharfedale web app for this phrase. Stored unencrypted in this browser: testing only.";
@@ -21,15 +22,6 @@ export function Phrase({ phrase }: { phrase: string }) {
       ))}
     </ol>
   );
-}
-
-async function copyText(text: string) {
-  try {
-    await navigator.clipboard.writeText(text);
-    return true;
-  } catch {
-    return false;
-  }
 }
 
 export function WalletNew() {
@@ -71,7 +63,7 @@ export function WalletNew() {
         <div className="split__main stack-lg">
           {phrase ? <Phrase phrase={phrase} /> : <div className="sealed on-dark"><span className="label">{error ? "Could not create a phrase" : "Creating a phrase…"}</span></div>}
           <div className="button-row">
-            <button className="button secondary" type="button" disabled={!phrase} onClick={async () => setCopied(await copyText(phrase!))}>{copied ? "Copied" : "Copy words"}</button>
+            <button className="button secondary" type="button" disabled={!phrase} onClick={() => void copyText(phrase!).then(() => setCopied(true), () => setCopied(false))}>{copied ? "Copied" : "Copy words"}</button>
             <button className="button secondary" type="button" onClick={() => void fresh()}>New phrase</button>
           </div>
         </div>
