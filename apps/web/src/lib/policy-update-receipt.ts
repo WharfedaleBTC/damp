@@ -11,7 +11,7 @@ export const policyUpdateReceiptSchema = z.object({
   deploymentId: hash,
   signerProfileId: z.string().min(1),
   txid: hash,
-  successorSequence: z.number().int().positive(),
+  successorSequence: z.number().int().nonnegative(),
   added: z.array(outpoint).max(64),
   removed: z.array(outpoint).max(64),
   createdAt: z.string().datetime(),

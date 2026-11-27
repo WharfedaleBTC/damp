@@ -22,10 +22,12 @@ import {
   bootstrap as bootstrapDeployment,
   buildBlacklist,
   deriveWalletAddress,
+  pauseScript,
   reissue,
   signerSessionRevision,
   signerSnapshot,
   signPolicyUpdate,
+  signResume,
   subscribeSigner,
   validateDeployment,
   validatePolicySnapshot,
@@ -82,7 +84,7 @@ import {
   registryPathForVerifierScript,
   verifyCanonicalRegistryFile,
 } from "../lib/registry";
-import { buildSuccessorPolicy, resolvePolicySnapshot, sha256Hex } from "../lib/policy-registry";
+import { buildSuccessorPolicy, resolvePolicySnapshot, sha256Hex, storedPolicySnapshot } from "../lib/policy-registry";
 import { bytesToHex } from "../lib/bytes";
 import { downloadBlob } from "../lib/download-json";
 import { bootstrapRecoverySchema, displaySupplyToBaseUnits, reissueSchema, setupFormDefaults, setupSchema, type ReissueForm, type SetupForm } from "../lib/form-schemas";
@@ -135,24 +137,39 @@ function issuerNetworkFeeLabel() {
   return `${formatUnits(issuerNetworkFee, 8)} ${nativeTicker()} (${issuerNetworkFee} sats)`;
 }
 
-function useLivePolicy(deployment: Deployment | null | undefined) {
+/**
+ * The verifier's live output and the policy it holds. While transfers are paused the live output
+ * is the pause output, which holds no policy: with `whilePaused`, `policy` is then the last policy
+ * before the pause (the one a resume returns to, or the parent of a new one) and `paused` is true.
+ */
+function useLivePolicy(deployment: Deployment | null | undefined, { whilePaused = false } = {}) {
   const anchor = useQuery({
     queryKey: ["anchor", deployment?.deploymentId],
     enabled: Boolean(deployment),
     queryFn: () => traverseLiveAnchor(requireDeployment(deployment), esploraUrlForDeployment(requireDeployment(deployment))),
   });
-  const policy = useQuery({
-    queryKey: ["policy", deployment?.deploymentId, anchor.data?.live.scriptPubkey],
-    enabled: Boolean(deployment && anchor.data),
-    queryFn: () => resolvePolicySnapshot(requireDeployment(deployment), anchor.data!.live.scriptPubkey),
+  const pause = useQuery({
+    queryKey: ["pause-script", deployment?.deploymentId],
+    enabled: Boolean(deployment && whilePaused),
+    staleTime: Number.POSITIVE_INFINITY,
+    queryFn: () => pauseScript(publicManifest(requireDeployment(deployment))),
   });
-  return { anchor, policy };
+  const paused = Boolean(whilePaused && anchor.data && pause.data && anchor.data.live.scriptPubkey === pause.data);
+  const policyScript = paused
+    ? [...anchor.data!.hops].reverse().find((hop) => hop.scriptPubkey !== pause.data)?.scriptPubkey
+    : anchor.data?.live.scriptPubkey;
+  const policy = useQuery({
+    queryKey: ["policy", deployment?.deploymentId, policyScript],
+    enabled: Boolean(deployment && policyScript && (!whilePaused || pause.data)),
+    queryFn: () => resolvePolicySnapshot(requireDeployment(deployment), policyScript!),
+  });
+  return { anchor, policy, paused };
 }
 
 export function AdminDashboard() {
   const deployment = useActiveDeployment();
   const signerState = useSyncExternalStore(subscribeSigner, signerSnapshot, signerSnapshot);
-  const { anchor, policy } = useLivePolicy(deployment.data);
+  const { anchor, policy, paused } = useLivePolicy(deployment.data, { whilePaused: true });
   const queryClient = useQueryClient();
   const [draft, setDraft] = useState<BlacklistEntry[]>([]);
   const [loadedScope, setLoadedScope] = useState<string>();
@@ -333,15 +350,26 @@ export function AdminDashboard() {
       if (selected.issuerDerivationIndex === undefined || selected.issuerProfileId !== signer.profileId) {
         throw new Error("This wallet is not attached as the issuer. Attach issuer control in Setup first.");
       }
-      const result = await signPolicyUpdate({
-        deployment: publicManifest(selected),
-        currentPolicy: current,
-        successorPolicy: successor,
-        verifierUtxo,
-        feeUtxos: fees,
-        fee: issuerNetworkFee.toString(),
-        issuerDerivationIndex: selected.issuerDerivationIndex,
-      });
+      // While paused, the verifier output is the pause output: resuming under the successor puts
+      // the new list in force and reopens transfers in the same issuer-signed transaction.
+      const result = paused
+        ? await signResume({
+          deployment: publicManifest(selected),
+          policy: successor,
+          verifierUtxo,
+          feeUtxos: fees,
+          fee: issuerNetworkFee.toString(),
+          issuerDerivationIndex: selected.issuerDerivationIndex,
+        })
+        : await signPolicyUpdate({
+          deployment: publicManifest(selected),
+          currentPolicy: current,
+          successorPolicy: successor,
+          verifierUtxo,
+          feeUtxos: fees,
+          fee: issuerNetworkFee.toString(),
+          issuerDerivationIndex: selected.issuerDerivationIndex,
+        });
       requireCurrentBlacklistScope(activeScope.current, scope);
       if (signerSnapshot().profileId !== signer.profileId) {
         throw new Error("The active wallet changed before broadcast. Review the policy update again.");
@@ -370,6 +398,12 @@ export function AdminDashboard() {
       const winning = await waitForAnchor(selected, successor.verifierScriptPubkey);
       await putDeployment({ ...selected, activeAnchor: `${winning.live.txid}:0`, confirmations: winning.live.confirmations });
       await putPolicySnapshot(successor, await sha256Hex(successor.verifierScriptPubkey));
+      // Start the new list's workspace from what is now in force. A list the verifier held before
+      // would otherwise bring back the draft left at that list.
+      await Promise.all([
+        putDraft(selected.deploymentId, blacklistDraftName(successor.policyRoot, signer.profileId), successor.entries),
+        putDraft(selected.deploymentId, pendingPolicyDraftName(successor.policyRoot, signer.profileId), null),
+      ]);
       if (activeScope.current === scope) {
         setPending(undefined);
         setPendingPath(undefined);
@@ -378,7 +412,7 @@ export function AdminDashboard() {
         setWorkspaceReady(false);
       }
       await Promise.all([queryClient.invalidateQueries({ queryKey: ["anchor", selected.deploymentId] }), queryClient.invalidateQueries({ queryKey: ["policy", selected.deploymentId] }), queryClient.invalidateQueries({ queryKey: ["policy-timeline", selected.deploymentId] }), queryClient.invalidateQueries({ queryKey: deploymentQueryKeys.active }), queryClient.invalidateQueries({ queryKey: walletSyncQueryKeys.wallet(signer.profileId, selected.network) })]);
-      if (activeScope.current === scope) setMessage(`Policy ${successor.sequence} active at ${winning.live.txid}:0.`);
+      if (activeScope.current === scope) setMessage(`The new blacklist is active at ${winning.live.txid}:0.`);
     } catch (error) {
       if (error instanceof AnchorConflictError && attemptedScope) {
         await putDraft(attemptedScope.deploymentId, pendingPolicyDraftName(attemptedScope.policyRoot, attemptedScope.signerProfileId), null);
@@ -405,13 +439,16 @@ export function AdminDashboard() {
       const current = policy.data;
       if (!current) throw new Error("Resolve the live policy first.");
       const scope = blacklistScope(selected.deploymentId, current.policyRoot, signerState.profileId);
-      successor = await buildSuccessorPolicy(selected, current, scopedDraft);
+      const built = await buildSuccessorPolicy(selected, current, scopedDraft);
+      // Back to a list the verifier held before: that policy is already in the registry.
+      const earlier = await storedPolicySnapshot(selected, built.verifierScriptPubkey);
+      successor = earlier ?? built;
       const path = await registryPathForVerifierScript(selected.deploymentId, successor.verifierScriptPubkey);
       requireCurrentBlacklistScope(activeScope.current, scope);
       setPending(successor);
       setPendingPath(path);
       await putDraft(selected.deploymentId, pendingPolicyDraftName(current.policyRoot, signerState.profileId), successor);
-      await publishWithIssuerKey(selected, path, successor);
+      if (!earlier) await publishWithIssuerKey(selected, path, successor);
       setPendingPublished(path);
     } catch (error) {
       setMessage(userFacingError(error));
@@ -452,6 +489,8 @@ export function AdminDashboard() {
     <AppShell section={selected ? `${selected.asset.ticker} — Blacklist` : "Blacklist"} title="Blacklist" back={selected ? { to: `/asset/${selected.deploymentId}`, label: selected.asset.name } : { to: "/assets", label: "Your assets" }} lede="Block exact coins. Holders can't spend a blocked coin until you unblock it; nothing else of theirs is affected.">
       {!selected ? <div className="notice">No deployment selected. <Link className="text-link" to="/assets">Open it from Your assets</Link>.</div> : selected.publication !== "published" ? <div className="notice">The policy is locked until the deployment's registry files are published. <Link className="text-link" to="/assets">Finish its setup</Link></div> : <div className="stack-xl">
         <AdminStatusStrip deploymentName={selected.asset.name} liveAnchorTxid={anchor.data?.live.txid} treeDepth={policy.data?.treeDepth} confirmations={anchor.data?.live.confirmations ?? 0} />
+        {paused && <div className="notice" role="status"><strong>Transfers are paused.</strong> You can still block or unblock coins: Apply puts the new list in force and resumes transfers in one transaction. To resume without changes, use Resume transfers on the <Link className="text-link" to="/asset/$deploymentId" params={{ deploymentId: selected.deploymentId }}>asset overview</Link>.</div>}
+        {policy.error && <p className="notice" role="alert">Could not resolve the live policy: {userFacingError(policy.error)}</p>}
         <div className="split">
           <div className="split__main stack-lg">
             <SectionHeading label="Entries" title={`${scopedDraft.length} blocked output${scopedDraft.length === 1 ? "" : "s"}`} aside={changeCount ? <Pill tone="warn">{changeCount} unpublished change{changeCount === 1 ? "" : "s"}</Pill> : <Pill>No changes</Pill>} />
@@ -477,7 +516,7 @@ export function AdminDashboard() {
               <div><dt>Capacity</dt><dd>D{depth} · {2 ** depth} entries</dd></div>
             </dl>
             <div className="button-row">
-              <button className="button primary" disabled={busy || !workspaceForCurrentPolicy || !(changes.added || changes.removed) || !signerState.walletReady} aria-busy={applying} type="button" onClick={() => void applyUpdate()}>{applying ? (activationPhase === "confirming" ? "Confirming…" : "Applying…") : !signerState.walletReady ? "Sync wallet first" : "Apply update"} <ArrowRight size={15} aria-hidden="true" /></button>
+              <button className="button primary" disabled={busy || !workspaceForCurrentPolicy || !(changes.added || changes.removed) || !signerState.walletReady} aria-busy={applying} type="button" onClick={() => void applyUpdate()}>{applying ? (activationPhase === "confirming" ? "Confirming…" : "Applying…") : !signerState.walletReady ? "Sync wallet first" : paused ? "Apply and resume" : "Apply update"} <ArrowRight size={15} aria-hidden="true" /></button>
               {confirmDiscard ? null : <button className="button secondary" disabled={busy || !workspaceForCurrentPolicy || !(changes.added || changes.removed || scopedPending)} type="button" onClick={() => setConfirmDiscard(true)}>Discard</button>}
             </div>
             {confirmDiscard && <div className="notice" role="alert">Discard all draft changes?<div className="button-row notice__actions"><button className="button secondary button--sm" type="button" onClick={() => setConfirmDiscard(false)}>Cancel</button><button className="button danger button--sm" type="button" onClick={() => void discardPolicyDraft()}>Discard</button></div></div>}
@@ -488,10 +527,10 @@ export function AdminDashboard() {
                 ["Takes effect when it confirms", activationPhase === "confirming" ? "active" : "todo"],
               ] as const).map(([label, state], index) => <li key={label} data-state={state}><span className="index-no">{state === "done" ? "✓" : String(index + 1).padStart(2, "0")}</span><span>{label}</span></li>)}
             </ol>
-            <p className="hint">Apply moves the verifier output to the new list. Until it confirms the old list still applies, and transfers built on the old verifier output must be rebuilt.</p>
+            <p className="hint">{paused ? "Apply moves the verifier output from the pause output to the new list, so transfers resume under it once it confirms." : "Apply moves the verifier output to the new list. Until it confirms the old list still applies, and transfers built on the old verifier output must be rebuilt."}</p>
           </aside>
         </div>
-        {policyUpdateReceipt && <PolicyUpdateReceiptPanel receipt={policyUpdateReceipt} deployment={selected} active={Boolean(policy.data && policy.data.sequence >= policyUpdateReceipt.successorSequence)} onDismiss={() => void dismissPolicyReceipt()} />}
+        {policyUpdateReceipt && <PolicyUpdateReceiptPanel receipt={policyUpdateReceipt} deployment={selected} active={Boolean(anchor.data?.hops.some((hop) => hop.txid === policyUpdateReceipt.txid) && (anchor.data.live.txid !== policyUpdateReceipt.txid || anchor.data.live.confirmations > 0))} onDismiss={() => void dismissPolicyReceipt()} />}
         {selected && <BlacklistHistory deployment={selected} />}
         {message && <p className="notice" role="status" aria-live="polite">{message}</p>}
         <TechnicalDetails label="Policy commitment details">
@@ -514,7 +553,9 @@ function PolicyUpdateReceiptPanel({ receipt, deployment, active, onDismiss }: { 
   const explorer = transactionExplorerUrl(deployment.network, receipt.txid);
   return <section className="panel stack-md" role="status" aria-live="polite">
     <div className="row row--between"><h2 className="h2">{active ? "Policy active" : "Policy update broadcast"}</h2><Pill tone={active ? "good" : "warn"}>{active ? "Confirmed" : "Pending"}</Pill></div>
-    <p className="hint">{active ? "The blocked outputs can no longer be spent." : "Blocked outputs become unspendable once the update confirms."}</p>
+    <p className="hint">{receipt.added.length
+      ? active ? "The blocked outputs can no longer be spent." : "Blocked outputs become unspendable once the update confirms."
+      : active ? "The unblocked outputs can be spent again." : "Unblocked outputs become spendable once the update confirms."}</p>
     <dl className="dl"><div><dt>Blocked</dt><dd>{receipt.added.length}</dd></div><div><dt>Unblocked</dt><dd>{receipt.removed.length}</dd></div><div><dt>Transaction</dt><dd><Hash value={receipt.txid} label="transaction ID" /></dd></div></dl>
     <div className="button-row">{explorer ? <a className="button secondary" href={explorer} target="_blank" rel="noreferrer">View transaction <ExternalLink size={14} aria-hidden="true" /></a> : null}<button className="button secondary" type="button" onClick={onDismiss}>Dismiss</button></div>
   </section>;

@@ -1,10 +1,14 @@
 import { pauseScript } from "./damp-signer";
 import { publicManifest, type BlacklistEntry, type Deployment, type PolicySnapshot } from "./domain";
 import { esploraUrlForDeployment, traverseLiveAnchor, type AnchorHop, type AnchorPoint } from "./esplora";
-import { resolvePolicyHistory, resolvePolicySnapshot } from "./policy-registry";
+import { resolvePolicySnapshot } from "./policy-registry";
 
 /** One activated policy: when the governance spend put it on chain, and what it changed. */
 export type PolicyEvent = {
+  /** 1-based, oldest first: the number the console shows ("Blacklist update #2"). */
+  number: number;
+  /** The deployment's first policy, set by the issuance. */
+  initial: boolean;
   snapshot: PolicySnapshot;
   txid?: string;
   blockHeight?: number;
@@ -29,23 +33,42 @@ export type PolicyTimeline = {
 
 export const entryKey = (entry: Pick<BlacklistEntry, "txid" | "vout">) => `${entry.txid}:${entry.vout}`;
 
-/** Where each policy of `history` (oldest first) took effect, and its change from the previous one. */
-export function policyEvents(history: PolicySnapshot[], hops: AnchorHop[], liveScript: string): PolicyEvent[] {
-  const events = history.map((snapshot, index) => {
-    const previous = index > 0 ? history[index - 1].entries : [];
-    const before = new Set(previous.map(entryKey));
+/**
+ * Every policy activation, newest first, read from the verifier's path on chain: each spend that
+ * moved it into another policy's script (not a holder transfer, which keeps the script, and not a
+ * pause; a resume to the policy it left isn't a new activation). A list the verifier held before
+ * (block a coin, then unblock it) returns to that earlier policy's script and counts again.
+ */
+export function policyEvents(
+  snapshots: ReadonlyMap<string, PolicySnapshot>,
+  hops: AnchorHop[],
+  liveScript: string,
+  pauseScript?: string,
+): PolicyEvent[] {
+  const events: PolicyEvent[] = [];
+  let lastScript: string | undefined;
+  let previous: PolicySnapshot | undefined;
+  for (const hop of hops) {
+    if (hop.scriptPubkey === pauseScript || hop.scriptPubkey === lastScript) continue;
+    const snapshot = snapshots.get(hop.scriptPubkey);
+    if (!snapshot) throw new Error(`No policy is known for the verifier script ${hop.scriptPubkey.slice(0, 16)}….`);
+    const before = new Set((previous?.entries ?? []).map(entryKey));
     const after = new Set(snapshot.entries.map(entryKey));
-    // The first spend into this script activated it; a resume after a pause returns to it later.
-    const hop = hops.find((candidate) => candidate.scriptPubkey === snapshot.verifierScriptPubkey);
-    return {
+    events.push({
+      number: events.length + 1,
+      initial: events.length === 0,
       snapshot,
-      txid: hop?.txid,
-      blockHeight: hop?.blockHeight,
+      txid: hop.txid,
+      blockHeight: hop.blockHeight,
       added: snapshot.entries.filter((entry) => !before.has(entryKey(entry))),
-      removed: previous.filter((entry) => !after.has(entryKey(entry))),
-      active: snapshot.verifierScriptPubkey === liveScript,
-    };
-  });
+      removed: (previous?.entries ?? []).filter((entry) => !after.has(entryKey(entry))),
+      active: false,
+    });
+    lastScript = hop.scriptPubkey;
+    previous = snapshot;
+  }
+  const latest = events[events.length - 1];
+  if (latest && latest.snapshot.verifierScriptPubkey === liveScript) latest.active = true;
   return events.reverse();
 }
 
@@ -55,17 +78,17 @@ export async function loadPolicyTimeline(deployment: Deployment): Promise<Policy
   const pause = await pauseScript(publicManifest(deployment));
   const transfers = traversal.hops.filter((hop, index) => index > 0 && hop.scriptPubkey !== pause && hop.scriptPubkey === traversal.hops[index - 1].scriptPubkey).length;
   const paused = traversal.live.scriptPubkey === pause;
-  // While paused, the history continues from the policy the verifier left.
-  const lastPolicyScript = [...traversal.hops].reverse().find((hop) => hop.scriptPubkey !== pause)?.scriptPubkey;
-  const latest = lastPolicyScript ? await resolvePolicySnapshot(deployment, lastPolicyScript) : null;
-  const history = latest ? await resolvePolicyHistory(deployment, latest) : [];
+  const scripts = [...new Set(traversal.hops.map((hop) => hop.scriptPubkey).filter((script) => script !== pause))];
+  const snapshots = new Map(await Promise.all(scripts.map(async (script) => [script, await resolvePolicySnapshot(deployment, script)] as const)));
+  const events = policyEvents(snapshots, traversal.hops, traversal.live.scriptPubkey, pause);
   return {
     live: traversal.live,
     tipHeight: traversal.tipHeight,
-    policy: paused ? null : latest,
+    // While paused, `events[0]` is still the policy the verifier left (the one a resume returns to).
+    policy: paused ? null : events[0]?.snapshot ?? null,
     paused,
     pauseScript: pause,
-    events: policyEvents(history, traversal.hops, traversal.live.scriptPubkey),
+    events,
     transfers,
     hops: traversal.hops,
   };
@@ -81,8 +104,8 @@ export function pageOf<T>(items: readonly T[], page: number, size: number) {
 const coins = (n: number) => `${n} coin${n === 1 ? "" : "s"}`;
 
 /** "Blocked 1 coin", "Unblocked 2 coins", "Initial policy: no blocked coins", … */
-export function describePolicyEvent(event: Pick<PolicyEvent, "snapshot" | "added" | "removed">) {
-  if (event.snapshot.sequence === 0) {
+export function describePolicyEvent(event: Pick<PolicyEvent, "initial" | "snapshot" | "added" | "removed">) {
+  if (event.initial) {
     return event.snapshot.entryCount ? `Initial policy: ${coins(event.snapshot.entryCount)} blocked` : "Initial policy: no blocked coins";
   }
   const parts = [];
@@ -92,12 +115,12 @@ export function describePolicyEvent(event: Pick<PolicyEvent, "snapshot" | "added
   return text[0].toUpperCase() + text.slice(1);
 }
 
-/** The policy sequence (1-based, as shown) in which each blocked coin was last added. */
+/** The update number (as shown) in which each blocked coin was last added. */
 export function blockedSince(events: PolicyEvent[]): Map<string, number> {
   const since = new Map<string, number>();
   for (const event of [...events].reverse()) {
     for (const entry of event.removed) since.delete(entryKey(entry));
-    for (const entry of event.added) since.set(entryKey(entry), event.snapshot.sequence + 1);
+    for (const entry of event.added) since.set(entryKey(entry), event.number);
   }
   return since;
 }

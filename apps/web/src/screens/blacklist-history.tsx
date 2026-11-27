@@ -19,14 +19,14 @@ export function BlacklistHistory({ deployment }: { deployment: Deployment }) {
           return (
             <>
               <div className="table-wrap"><table className="table"><caption className="sr-only">Blacklist update history</caption>
-                <thead><tr><th scope="col">Policy</th><th scope="col">Block</th><th scope="col">Change</th><th scope="col">After</th><th scope="col">Transaction</th></tr></thead>
+                <thead><tr><th scope="col">Policy</th><th scope="col">Block</th><th scope="col">Change</th><th scope="col">Blocked after</th><th scope="col">Transaction</th></tr></thead>
                 <tbody>
                   {view.rows.map((event) => (
-                    <tr key={event.snapshot.policyRoot}>
-                      <td data-label="Policy">#{event.snapshot.sequence + 1} {event.active && <Pill tone="good">Active</Pill>}</td>
+                    <tr key={event.number}>
+                      <td data-label="Policy">#{event.number} {event.active && <Pill tone="good">Active</Pill>}</td>
                       <td data-label="Block">{event.blockHeight?.toLocaleString("en-US") ?? "—"}</td>
                       <td data-label="Change">{describePolicyEvent(event)}</td>
-                      <td data-label="After">{event.snapshot.entryCount} of {2 ** event.snapshot.treeDepth}</td>
+                      <td data-label="Blocked after">{event.snapshot.entryCount}</td>
                       <td data-label="Transaction">{event.txid ? <code title={event.txid}>{shortHash(event.txid, 8, 6)}</code> : "—"}</td>
                     </tr>
                   ))}

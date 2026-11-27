@@ -514,6 +514,54 @@ fn managed_lifecycle_builds_and_executes_every_operation() -> anyhow::Result<()>
     })?;
     assert_eq!(policy_update.review.successor_depth, Some(TreeDepth::D5));
 
+    // Back to the initial list: its script is the initial policy's, so the update returns to that
+    // stored snapshot (an earlier sequence, its own parent) instead of extending the current one.
+    let returned = signer.update_policy(PolicyUpdateRequest {
+        deployment: bootstrapped.deployment.clone(),
+        current_policy: successor.clone(),
+        successor_policy: bootstrapped.initial_policy.clone(),
+        verifier_utxo: parent_utxo(
+            &policy_update.txid,
+            0,
+            &policy_update.transaction,
+            None,
+            None,
+        ),
+        fee_utxos: vec![parent_utxo(
+            &policy_update.txid,
+            1,
+            &policy_update.transaction,
+            Some(WalletKeyLocator {
+                branch: simplicity_damp_signer::keys::WalletBranch::Receive,
+                index: simplicity_damp_signer::keys::KeyIndex::ZERO,
+            }),
+            None,
+        )],
+        fee: "4000".parse().expect("valid fixture amount"),
+        issuer_derivation_index: bootstrapped.issuer_derivation_index,
+    })?;
+    assert_eq!(returned.review.successor_depth, Some(TreeDepth::D4));
+    // Moving to the policy already in force is refused.
+    assert!(
+        signer
+            .update_policy(PolicyUpdateRequest {
+                deployment: bootstrapped.deployment.clone(),
+                current_policy: successor.clone(),
+                successor_policy: successor.clone(),
+                verifier_utxo: parent_utxo(
+                    &policy_update.txid,
+                    0,
+                    &policy_update.transaction,
+                    None,
+                    None
+                ),
+                fee_utxos: Vec::new(),
+                fee: "4000".parse().expect("valid fixture amount"),
+                issuer_derivation_index: bootstrapped.issuer_derivation_index,
+            })
+            .is_err()
+    );
+
     let update_anchor = parent_utxo(
         &policy_update.txid,
         0,

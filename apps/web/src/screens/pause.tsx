@@ -91,7 +91,7 @@ export function PauseControl({ deployment }: { deployment: Deployment }) {
         <h2 className="section-head__title">{paused ? "Transfers are paused" : "Pause all transfers"}</h2>
         <p className="hint">
           {paused
-            ? `No holder can send ${deployment.asset.ticker} until you resume. Resuming puts the verifier back under the current blacklist (policy #${(resumeTo?.sequence ?? 0) + 1}).`
+            ? `No holder can send ${deployment.asset.ticker} until you resume. Resuming puts the verifier back under the current blacklist (update #${t.events[0]?.number ?? 1}).`
             : `Moves the verifier output to a key only this wallet controls. No holder can send ${deployment.asset.ticker} until you resume; their coins stay theirs. Each step is one issuer-signed transaction.`}
         </p>
         {confirming && !paused && (

@@ -10,10 +10,24 @@ export async function resolvePolicySnapshot(
   deployment: Deployment,
   liveVerifierScript: string,
 ): Promise<PolicySnapshot> {
+  const snapshot = await storedPolicySnapshot(deployment, liveVerifierScript);
+  if (!snapshot) throw new Error("The live verifier policy is not published in the registry.");
+  return snapshot;
+}
+
+/**
+ * The registry's policy for a verifier script, checked, or null when it holds none. A blacklist
+ * the verifier held before (block a coin, then unblock it) has that earlier policy's script, so
+ * an update back to it reuses the stored snapshot instead of publishing a new one at that path.
+ */
+export async function storedPolicySnapshot(
+  deployment: Deployment,
+  liveVerifierScript: string,
+): Promise<PolicySnapshot | null> {
   const verifierScriptHash = await sha256Hex(liveVerifierScript);
   const path = await registryPathForVerifierScript(deployment.deploymentId, liveVerifierScript);
   const raw = await fetchCanonicalRegistryFile(path);
-  if (!raw) throw new Error("The live verifier policy is not published in the registry.");
+  if (!raw) return null;
   const snapshot = policySnapshotSchema.parse(JSON.parse(raw));
   if (raw !== canonicalRegistryContent(snapshot)) {
     throw new Error("The live verifier policy is not encoded as canonical registry bytes.");

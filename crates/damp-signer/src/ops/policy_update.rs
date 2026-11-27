@@ -21,19 +21,31 @@ pub fn sign_policy_update(
         "successor policy deployment mismatch"
     );
     anyhow::ensure!(
-        request.current_policy.sequence().checked_add(1)
-            == Some(request.successor_policy.sequence()),
-        "successor policy sequence must increment exactly once"
+        request.successor_policy.policy_root() != request.current_policy.policy_root(),
+        "the successor policy is the current policy"
     );
-    anyhow::ensure!(
-        request.successor_policy.parent_policy_root() == Some(request.current_policy.policy_root()),
-        "successor policy does not name the current policy as parent"
-    );
-    anyhow::ensure!(
-        request.successor_policy.parent_verifier_script_hash()
-            == Some(request.current_policy.verifier_script_hash()),
-        "successor policy does not name the current verifier script as parent"
-    );
+    // A new policy extends the current one. A list the verifier held before (for example after
+    // blocking a coin and unblocking it) has the same verifier script as that earlier policy, and
+    // the registry keeps one policy per script: the update then returns to the earlier snapshot,
+    // which keeps its own sequence and parent.
+    let returning = request.successor_policy.sequence() <= request.current_policy.sequence();
+    if !returning {
+        anyhow::ensure!(
+            request.current_policy.sequence().checked_add(1)
+                == Some(request.successor_policy.sequence()),
+            "successor policy sequence must increment exactly once"
+        );
+        anyhow::ensure!(
+            request.successor_policy.parent_policy_root()
+                == Some(request.current_policy.policy_root()),
+            "successor policy does not name the current policy as parent"
+        );
+        anyhow::ensure!(
+            request.successor_policy.parent_verifier_script_hash()
+                == Some(request.current_policy.verifier_script_hash()),
+            "successor policy does not name the current verifier script as parent"
+        );
+    }
     let current_set = request.current_policy.tree();
     let successor_set = request.successor_policy.tree();
     let current = current_set.commitment();

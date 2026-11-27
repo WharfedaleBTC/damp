@@ -118,7 +118,7 @@ function AssetCard({ deployment }: { deployment: Deployment }) {
         <div><dt>Issued</dt><dd>{formatUnits(issued.data?.issued || BigInt(deployment.issuedSupply), asset.precision)}</dd></div>
         <div><dt>Supply</dt><dd>{supplyModeLabel(deployment.supplyMode)}</dd></div>
         {published
-          ? <div><dt>Blacklist</dt><dd>{policy ? `${policy.entryCount} of ${2 ** policy.treeDepth}` : timeline.data ? "—" : "…"}</dd></div>
+          ? <div><dt>Blacklist</dt><dd>{policy ? `${policy.entryCount} blocked` : timeline.data ? "—" : "…"}</dd></div>
           : <div><dt>Step</dt><dd>{deployment.confirmations > 0 ? "Publish to the registry" : "Waiting for confirmation"}</dd></div>}
         <div><dt>Transfers</dt><dd>{timeline.data ? holderTransfers(timeline.data, issued.data?.issuances).toLocaleString("en-US") : published ? "…" : "—"}</dd></div>
       </dl>
@@ -301,7 +301,7 @@ function AssetActivity({ deployment }: { deployment: Deployment }) {
   const rows: Row[] = t.events.map((event) => ({
     key: event.snapshot.policyRoot,
     height: event.blockHeight,
-    title: event.snapshot.sequence === 0 ? `Issued ${formatUnits(deployment.issuedSupply, deployment.asset.precision)} ${deployment.asset.ticker}` : `Blacklist update #${event.snapshot.sequence + 1}`,
+    title: event.initial ? `Issued ${formatUnits(deployment.issuedSupply, deployment.asset.precision)} ${deployment.asset.ticker}` : `Blacklist update #${event.number}`,
     text: <>{describePolicyEvent(event)}{event.txid && <> · tx <span className="mono">{shortHash(event.txid, 4, 4)}</span></>}</>,
     badge: event.active ? <Pill tone="good">Active</Pill> : <Pill>Replaced</Pill>,
   }));
@@ -356,7 +356,7 @@ export function AssetOverview({ emergency }: { emergency?: (deployment: Deployme
         <Figures items={[
           ["Issued", <>{formatUnits(issued.data?.issued || BigInt(deployment.issuedSupply), asset.precision)} <small>{asset.ticker}</small></>],
           ["Transfers", t ? holderTransfers(t, issued.data?.issuances).toLocaleString("en-US") : "…"],
-          ["Blocked coins", policy ? <>{policy.entryCount} <small>of {2 ** policy.treeDepth}</small></> : t ? "—" : "…"],
+          ["Blocked coins", policy ? policy.entryCount : t ? "—" : "…"],
           ["Verifier", t ? (policy ? <>Live {t.live.blockHeight !== undefined && <small>block {t.live.blockHeight.toLocaleString("en-US")}</small>}</> : "Paused") : "…"],
         ]} />
         <ul className="action-cards">

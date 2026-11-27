@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 
-vi.mock("./policy-registry", () => ({ resolvePolicyHistory: vi.fn(), resolvePolicySnapshot: vi.fn() }));
+vi.mock("./policy-registry", () => ({ resolvePolicySnapshot: vi.fn() }));
 
 import type { PolicySnapshot } from "./domain";
 import { blockedSince, describePolicyEvent, pageOf, pauseEvents, policyEvents } from "./policy-timeline";
@@ -27,6 +27,7 @@ function snapshot(sequence: number, script: string, entries: ReturnType<typeof c
 
 describe("policy timeline", () => {
   const history = [snapshot(0, "5100", []), snapshot(1, "5101", [coin(1), coin(2)]), snapshot(2, "5102", [coin(2)])];
+  const known = new Map(history.map((policy) => [policy.verifierScriptPubkey, policy]));
   const hops = [
     { txid: "01".repeat(32), scriptPubkey: "5100", blockHeight: 10 },
     { txid: "02".repeat(32), scriptPubkey: "5100", blockHeight: 11 },
@@ -36,14 +37,14 @@ describe("policy timeline", () => {
   ];
 
   it("dates each policy by the spend that moved the verifier into its script, newest first", () => {
-    const events = policyEvents(history, hops, "5102");
-    expect(events.map((e) => [e.snapshot.sequence, e.blockHeight, e.active])).toEqual([[2, 30, true], [1, 20, false], [0, 10, false]]);
+    const events = policyEvents(known, hops, "5102");
+    expect(events.map((e) => [e.number, e.snapshot.sequence, e.blockHeight, e.active])).toEqual([[3, 2, 30, true], [2, 1, 20, false], [1, 0, 10, false]]);
     expect(events[0].removed).toEqual([coin(1)]);
     expect(events[1].added).toEqual([coin(1), coin(2)]);
   });
 
   it("describes changes and when each blocked coin was added", () => {
-    const events = policyEvents(history, hops, "5102");
+    const events = policyEvents(known, hops, "5102");
     expect(events.map(describePolicyEvent)).toEqual(["Unblocked 1 coin", "Blocked 2 coins", "Initial policy: no blocked coins"]);
     expect([...blockedSince(events)]).toEqual([[`${coin(2).txid}:2`, 2]]);
   });
@@ -51,7 +52,17 @@ describe("policy timeline", () => {
   it("finds pauses and resumes, and keeps a resumed policy's first activation", () => {
     const paused = [...hops, { txid: "06".repeat(32), scriptPubkey: "51ff", blockHeight: 40 }, { txid: "07".repeat(32), scriptPubkey: "5102", blockHeight: 50 }];
     expect(pauseEvents(paused, "51ff").map((e) => [e.kind, e.blockHeight])).toEqual([["resumed", 50], ["paused", 40]]);
-    expect(policyEvents(history, paused, "5102")[0]).toMatchObject({ blockHeight: 30, active: true });
+    expect(policyEvents(known, paused, "5102", "51ff")[0]).toMatchObject({ number: 3, blockHeight: 30, active: true });
+    // Paused: the newest event is still the policy the verifier left, not active.
+    expect(policyEvents(known, paused.slice(0, -1), "51ff", "51ff")[0]).toMatchObject({ number: 3, active: false });
+  });
+
+  it("counts a return to an earlier list as an update of its own", () => {
+    const back = [...hops.slice(0, 4), { txid: "08".repeat(32), scriptPubkey: "5100", blockHeight: 25 }];
+    const events = policyEvents(known, back, "5100");
+    expect(events.map((e) => [e.number, e.snapshot.sequence, e.blockHeight, e.active])).toEqual([[3, 0, 25, true], [2, 1, 20, false], [1, 0, 10, false]]);
+    expect(events.map(describePolicyEvent)).toEqual(["Unblocked 2 coins", "Blocked 2 coins", "Initial policy: no blocked coins"]);
+    expect(blockedSince(events).size).toBe(0);
   });
 
   it("pages lists", () => {
