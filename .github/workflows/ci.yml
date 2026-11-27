@@ -1,8 +1,9 @@
-# Checks the DAMP workspace and the web app; on main and on version tags publishes the images
+# Checks the DAMP workspace and the web app; on the default branch (wharfedale) and on version
+# tags publishes the images
 # ghcr.io/wharfedalebtc/damp-web (the issuer console) and ghcr.io/wharfedalebtc/damp-registry (the
 # registry service), each linux/amd64 + linux/arm64.
 #
-#   push to main     → image tags `latest` and `sha-<short>`
+#   push to wharfedale → image tags `latest` and `sha-<short>`
 #   push tag vX.Y.Z  → image tags `X.Y.Z`, `X.Y` and `sha-<short>`
 #   pull request     → checks only
 #
@@ -19,7 +20,7 @@ name: ci
 
 on:
   push:
-    branches: [main]
+    branches: [wharfedale]
     tags: ["v*"]
   pull_request:
   workflow_dispatch:
