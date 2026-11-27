@@ -77,6 +77,48 @@ impl Chain {
         tx
     }
 
+    /// A coin to `address` with its asset and amount blinded, as the faucet and the web wallet
+    /// send WBTC.
+    fn fund_confidential(
+        &mut self,
+        address: &elements::Address,
+        asset: AssetId,
+        value: u64,
+        tag: u8,
+    ) -> Transaction {
+        use elements::confidential::{AssetBlindingFactor, ValueBlindingFactor};
+        let spent = [elements::TxOutSecrets::new(
+            asset,
+            AssetBlindingFactor::zero(),
+            value,
+            ValueBlindingFactor::zero(),
+        )];
+        let (output, ..) = TxOut::new_not_last_confidential(
+            &mut rand::thread_rng(),
+            elements::secp256k1_zkp::SECP256K1,
+            value,
+            address,
+            asset,
+            &spent,
+        )
+        .unwrap();
+        assert!(matches!(output.asset, Asset::Confidential(_)));
+        let tx = Transaction {
+            version: 2,
+            lock_time: elements::LockTime::ZERO,
+            input: vec![TxIn {
+                previous_output: OutPoint::new(Txid::from_byte_array([tag; 32]), 0),
+                ..Default::default()
+            }],
+            output: vec![output],
+        };
+        self.ledger.insert(
+            OutPoint::new(tx.txid(), 0),
+            UtxoEntry::new(tx.output[0].clone(), 0, false),
+        );
+        tx
+    }
+
     fn context(&self) -> ChainCtx {
         ChainCtx {
             height: self.height + 1,
@@ -494,6 +536,114 @@ fn consensus_rejects_a_transaction_signed_for_another_genesis() -> anyhow::Resul
             }
         ),
         "{error:?}"
+    );
+    Ok(())
+}
+
+/// Governance spends paid with wallet coins whose asset is blinded: the faucet and the web wallet
+/// send WBTC that way, and an issuer often holds nothing else.
+#[test]
+fn governance_accepts_fee_coins_with_a_blinded_asset() -> anyhow::Result<()> {
+    let network = DeploymentNetwork::wharfedale([2; 32]);
+    let mut chain = Chain::new(network);
+    let policy_asset = AssetId::from_byte_array([0x5a; 32]);
+    let issuer = Signer::new(MNEMONIC, network)?;
+    let funding = [
+        chain.fund(wallet_script(&issuer, 0), policy_asset, 100_000, 1),
+        chain.fund(wallet_script(&issuer, 1), policy_asset, 100_000, 2),
+    ];
+    let boot = issuer.bootstrap(BootstrapRequest {
+        network,
+        policy_asset: public_asset(policy_asset),
+        deployment_salt: "33".repeat(32).parse()?,
+        asset: AssetMetadata::new("Blinded fees".to_owned(), "BFEE".to_owned(), 0)?,
+        issued_supply: "1000".parse()?,
+        supply_mode: SupplyMode::Fixed,
+        policy_utxos: vec![
+            coin(&funding[0], 0, wallet(0)),
+            coin(&funding[1], 0, wallet(1)),
+        ],
+        fee: "4000".parse()?,
+        required_confirmations: 1,
+    })?;
+    let boot_tx = chain.submit("bootstrap", &boot.transaction, 4000);
+    let deployment = boot.deployment.clone();
+    let blinded = |chain: &mut Chain, index: u32, tag: u8| {
+        let address = issuer
+            .wallet_address(WalletBranch::Receive, index.try_into().unwrap())
+            .unwrap();
+        chain.fund_confidential(
+            address.confidential_address.as_address(),
+            policy_asset,
+            50_000,
+            tag,
+        )
+    };
+
+    let fee = blinded(&mut chain, 2, 3);
+    let paused = issuer.pause(PauseRequest {
+        deployment: deployment.clone(),
+        current_policy: boot.initial_policy.clone(),
+        verifier_utxo: coin(&boot_tx, 0, Ownership::Unlocated),
+        fee_utxos: vec![coin(&fee, 0, wallet(2))],
+        fee: "4000".parse()?,
+        issuer_derivation_index: boot.issuer_derivation_index,
+    })?;
+    let pause_tx = chain.submit("pause, blinded fee coin", &paused.transaction, 4000);
+
+    let fee = blinded(&mut chain, 3, 4);
+    let resumed = issuer.resume(ResumeRequest {
+        deployment: deployment.clone(),
+        policy: boot.initial_policy.clone(),
+        verifier_utxo: coin(&pause_tx, 0, Ownership::Unlocated),
+        fee_utxos: vec![coin(&fee, 0, wallet(3))],
+        fee: "4000".parse()?,
+        issuer_derivation_index: boot.issuer_derivation_index,
+    })?;
+    let resume_tx = chain.submit("resume, blinded fee coin", &resumed.transaction, 4000);
+
+    let entry = BlacklistEntry::new(
+        damp_core::ledger::Outpoint::new(
+            ConsensusTxid::from(boot_tx.txid().to_byte_array()).into(),
+            1,
+        ),
+        None,
+    )?;
+    let successor_set = PolicySet::new(TreeDepth::D4, [entry.key()])?;
+    let prepared = Signer::prepare_policy(PreparePolicyRequest {
+        deployment: deployment.clone(),
+        policy: successor_set.commitment(),
+    })?;
+    let successor: PolicySnapshot = damp_core::registry::wire::SnapshotFields {
+        schema: REGISTRY_SCHEMA.to_owned(),
+        protocol: PROTOCOL_ID.to_owned(),
+        deployment_id: boot.deployment_id,
+        sequence: 1,
+        parent_policy_root: Some(boot.initial_policy.policy_root()),
+        parent_verifier_script_hash: Some(boot.initial_policy.verifier_script_hash()),
+        tree_depth: TreeDepth::D4,
+        set_root: successor_set.commitment().root(),
+        entry_count: 1,
+        policy_root: prepared.policy_root,
+        verifier_program_hash: prepared.verifier_program_hash,
+        verifier_script_pubkey: prepared.verifier_script_pubkey,
+        entries: vec![entry],
+    }
+    .try_into()?;
+    let fee = blinded(&mut chain, 4, 5);
+    let update = issuer.update_policy(PolicyUpdateRequest {
+        deployment: deployment.clone(),
+        current_policy: boot.initial_policy.clone(),
+        successor_policy: successor.clone(),
+        verifier_utxo: coin(&resume_tx, 0, Ownership::Unlocated),
+        fee_utxos: vec![coin(&fee, 0, wallet(4))],
+        fee: "6000".parse()?,
+        issuer_derivation_index: boot.issuer_derivation_index,
+    })?;
+    let update_tx = chain.submit("policy update, blinded fee coin", &update.transaction, 6000);
+    assert_eq!(
+        update_tx.output[0].script_pubkey.as_bytes(),
+        successor.verifier_script_pubkey().as_bytes()
     );
     Ok(())
 }

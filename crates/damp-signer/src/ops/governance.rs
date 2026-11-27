@@ -22,8 +22,8 @@ use crate::ops::review::{OperationReview, SignedOperation};
 use crate::ops::transfer::finish;
 use crate::seed::Seed;
 use crate::transaction::{
-    add_validated_input, add_wallet_metadata, decode_utxo, finalize_wallet_inputs,
-    select_fee_funding, wallet_address,
+    add_validated_input, add_wallet_metadata, decode_confidential_wallet_utxo, decode_utxo,
+    finalize_wallet_inputs, select_fee_funding, wallet_address,
 };
 use crate::utxo::input::Utxo;
 
@@ -100,7 +100,8 @@ pub(crate) fn sign_governance_move(
     let fee_candidates = m
         .fee_utxos
         .iter()
-        .map(|utxo| decode_utxo(signer, utxo, policy_asset))
+        // Wallet coins: the faucet and the web wallet send WBTC with its asset blinded too.
+        .map(|utxo| decode_confidential_wallet_utxo(signer, utxo, policy_asset))
         .collect::<anyhow::Result<Vec<_>>>()?;
     let selected_fees = select_fee_funding(fee_candidates, fee, usize::MAX, 1)?;
     let fee_total = selected_fees.iter().try_fold(0u64, |sum, utxo| {

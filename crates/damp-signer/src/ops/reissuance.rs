@@ -102,7 +102,8 @@ pub fn reissue(
     let fee_candidates = request
         .fee_utxos
         .iter()
-        .map(|utxo| decode_utxo(signer, utxo, policy_asset))
+        // Wallet coins: the faucet and the web wallet send WBTC with its asset blinded too.
+        .map(|utxo| decode_confidential_wallet_utxo(signer, utxo, policy_asset))
         .collect::<anyhow::Result<Vec<_>>>()?;
     let selected_fees = select_fee_funding(fee_candidates, fee, usize::MAX, 1)?;
     let fee_total = selected_fees.iter().try_fold(0u64, |sum, utxo| {
